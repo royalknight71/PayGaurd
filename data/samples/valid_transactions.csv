@@ -1,0 +1,6 @@
+external_transaction_id,vendor_id,vendor_name,invoice_reference,amount,currency,transaction_timestamp
+TXN-VAL-001,VND-101,"Alpha Supplies, Pvt. Ltd.",INV-1001,5000.00,INR,2026-12-01T10:30:00Z
+TXN-VAL-002,VND-102,Beta Technologies,INV-2002,1250.75,INR,2026-12-01T11:15:00+05:30
+TXN-VAL-003,VND-103,Gamma Logistics,INV/3003,18999.5,INR,2026-12-02T09:00:00Z
+TXN-VAL-004,VND-104,Delta Cloud Services,INV_0045,42000,INR,2026-12-02T14:45:30Z
+TXN-VAL-005,VND-105,"Omega Packaging, LLP",INV 5005,750.25,INR,2026-12-03T16:20:00Z

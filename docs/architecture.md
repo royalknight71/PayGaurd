@@ -73,16 +73,16 @@ flowchart TB
 
 ---
 
-## 2. Day 1 Implemented vs. Planned Components
+## 2. Implemented vs. Planned Components (Day 2 Status)
 
-| Component | Status on Day 1 | Notes |
+| Component | Status (Day 2) | Notes |
 |---|---|---|
-| **PostgreSQL Schema & SQL Migrations** | **Implemented** | `ingestion_batches`, `transactions`, `alerts`, `audit_logs` tables, constraints, and indexes created via SQL migrations. |
-| **Docker Compose (PostgreSQL)** | **Implemented** | Local PostgreSQL 16 container with health check and named persistent volume. |
-| **Application Config & Logging** | **Implemented** | Environment-based validated config (`internal/config`) and `log/slog` structured logging. |
-| **Database Pool (`pgxpool`)** | **Implemented** | Managed connection pool with bounded startup and readiness ping timeouts (`internal/database`). |
-| **HTTP Server, Middleware & Probes** | **Implemented** | `net/http` server, panic recovery & request logging middleware, JSON response helpers, `/health`, `/ready`, and graceful shutdown. |
-| **Transaction Ingestion Module** | Planned (Day 2) | CSV parsing, validation, paise conversion, invoice normalization, batch tracking. |
+| **PostgreSQL Schema & SQL Migrations** | **Implemented (Day 1)** | `ingestion_batches`, `transactions`, `alerts`, `audit_logs` tables, constraints, and indexes created via SQL migrations. |
+| **Docker Compose (PostgreSQL)** | **Implemented (Day 1)** | Local PostgreSQL 16 container with health check and named persistent volume. |
+| **Application Config & Logging** | **Implemented (Day 1)** | Environment-based validated config (`internal/config`) and `log/slog` structured logging. |
+| **Database Pool (`pgxpool`)** | **Implemented (Day 1)** | Managed connection pool with bounded startup and readiness ping timeouts (`internal/database`). |
+| **HTTP Server, Middleware & Probes** | **Implemented (Day 1)** | `net/http` server, panic recovery & request logging middleware, JSON response helpers, `/health`, `/ready`, and graceful shutdown. |
+| **Transaction Ingestion Module** | **Implemented (Day 2)** | Multipart CSV upload (`POST /api/v1/transactions/import`), `5 MiB` / `10,000`-row limits, SHA-256 idempotency, paise parsing, invoice normalization, conflict checks, and `GET /api/v1/ingestion/batches/{id}`. |
 | **Detection Engine (Exact, Fuzzy, Rules)** | Planned (Days 3–5) | Exact hash matching, Levenshtein candidate comparison, anomaly rules. |
 | **Risk Scoring Module** | Planned (Day 5) | Deterministic weighted scoring (`0–100`) and severity mapping. |
 | **React Frontend & Dashboard** | Planned (Day 6) | Dashboard charts (Recharts), transaction/alert tables, CSV upload UI. |
@@ -102,14 +102,18 @@ flowchart TB
 
 ---
 
-## 4. Planned Data & Request Flows
+## 4. Data & Request Flows
 
-### Transaction Movement Through the System (Days 2–5)
-1. An analyst uploads a synthetic CSV file via `POST /api/v1/batches` (future endpoint).
-2. The Ingestion Module hashes the raw file bytes; if `file_hash` already exists in `ingestion_batches`, the duplicate upload is rejected idempotently.
-3. Each CSV row is validated (positive INR amount, valid timestamp, non-empty vendor & invoice reference), normalized, and persisted in `transactions` under the batch ID (skipping/recording rows whose `external_transaction_id` already exists).
-4. Once committed, the Detection Engine queries candidate transactions and runs Exact, Fuzzy, and Anomaly detectors.
-5. Triggered findings pass through the Risk Scoring Module, which writes deduplicated `alerts` rows with `status = 'pending'`.
+### Transaction Ingestion Flow (Implemented: Day 2)
+1. An analyst or client uploads a synthetic CSV file via `POST /api/v1/transactions/import` (`multipart/form-data`, field `file`, bounded to `5 MiB` and `10,000` records).
+2. The parser validates UTF-8 encoding, optional BOM, exact 7-column MVP header, and CSV structure (`encoding/csv`). Structurally malformed files fail with `400` or `413` before touching PostgreSQL.
+3. The Ingestion Module hashes raw file bytes with SHA-256, validates and normalizes each row (exact `int64` paise, `INR` currency, normalized invoice reference, UTC microsecond-bounded timestamp), enforces a deterministic first-valid-record policy within the file, and sorts candidates by `external_transaction_id`.
+4. Inside a single PostgreSQL `READ COMMITTED` transaction, `INSERT INTO ingestion_batches ... ON CONFLICT (file_hash) DO NOTHING` creates a batch or detects a replay (`200 OK` with `replayed: true`). New batches insert candidates via `ON CONFLICT (external_transaction_id) DO NOTHING`, classify collisions as `DUPLICATE_SOURCE_RECORD` or `TRANSACTION_ID_CONFLICT`, finalize batch counts, and commit (`201 Created`).
+5. Batch metadata and counts can be queried anytime via `GET /api/v1/ingestion/batches/{id}`.
+
+### Planned Detection Flow (Days 3–5 — Not Yet Implemented)
+1. Once transactions are committed, the Detection Engine will query candidate transactions and run Exact, Fuzzy, and Anomaly detectors.
+2. Triggered findings will pass through the Risk Scoring Module, writing deduplicated `alerts` rows with `status = 'pending'`.
 
 ### Future Manual Review Flow (Day 7)
 1. The React frontend fetches `pending` alerts sorted by risk score/severity.

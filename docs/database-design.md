@@ -94,6 +94,7 @@ Tracks each CSV dataset import attempt and its processing summary.
 | `completed_at` | `TIMESTAMPTZ` | Nullable | Batch completion/failure timestamp. |
 
 - **Additional Table Constraint:** `CHECK (accepted_rows + rejected_rows <= total_rows)` prevents inconsistent row accounting.
+- **Day 2 Implementation Alignment:** Day 2 runs entirely on the Day 1 schema without requiring a `000003` migration. Under the MVP counting policy, `total_rows = accepted_rows + rejected_rows`, where `rejected_rows` includes field validation errors, `DUPLICATE_SOURCE_RECORD`, and `TRANSACTION_ID_CONFLICT` rows (distinguished in API responses via `errors[].code`). Unexpected database errors roll back the entire `READ COMMITTED` transaction, so incomplete `'processing'` or `'failed'` batches are not left behind on unexpected failures.
 - **File-Level Idempotency Limitation:** `UNIQUE (file_hash)` stops exact byte-for-byte re-uploads of the same file. However, it **does not** detect overlapping rows across two different CSV exports (e.g., `week1.csv` and `week1_and_week2.csv` will have different `file_hash` values). Overlapping technical records across files are handled by `UNIQUE (external_transaction_id)` on `transactions`.
 
 ---

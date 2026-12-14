@@ -1,0 +1,3 @@
+external_transaction_id,vendor_id,vendor_name,invoice_reference,amount,currency,transaction_timestamp
+TXN-BAD-001,VND-501,"Unclosed Quote Vendor,INV-001,1000.00,INR,2026-12-08T10:00:00Z
+TXN-BAD-002,VND-502,Extra Column Corp,INV-002,2000.00,INR,2026-12-08T11:00:00Z,EXTRA_COL
