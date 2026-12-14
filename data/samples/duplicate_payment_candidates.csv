@@ -1,0 +1,5 @@
+external_transaction_id,vendor_id,vendor_name,invoice_reference,amount,currency,transaction_timestamp
+TXN-DUP-001,VND-301,Horizon Security Services,INV-8801,25000.00,INR,2026-12-05T09:00:00Z
+TXN-DUP-002,VND-301,Horizon Security Services,INV-8801,25000.00,INR,2026-12-05T09:05:00Z
+TXN-DUP-003,VND-302,Kaveri Facility Care,INV-9902,14500.50,INR,2026-12-06T10:00:00Z
+TXN-DUP-004,VND-302,Kaveri Facility Care,inv/9902,14500.50,INR,2026-12-06T11:30:00Z

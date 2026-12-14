@@ -1,6 +1,6 @@
-# PayGuard — Engineering Decisions Log (Day 1)
+# PayGuard — Engineering Decisions Log (Days 1–2)
 
-This document records the key architectural and technical decisions made during Day 1 of PayGuard. Each entry captures the decision, rationale, alternatives considered, and trade-offs.
+This document records the key architectural and technical decisions made across PayGuard. Each entry captures the decision, rationale, alternatives considered, and trade-offs.
 
 ---
 
@@ -81,3 +81,85 @@ This document records the key architectural and technical decisions made during 
 - **Reason:** Because Day 1 does not implement authentication yet, binding to `0.0.0.0` would expose the local server to other devices on the same LAN. Defaulting to `127.0.0.1` keeps development endpoints loopback-only while allowing explicit `APP_HOST=0.0.0.0` override for future container deployments.
 - **Alternative Considered:** Binding `:8080` unconditionally or adding early authentication middleware on Day 1.
 - **Trade-Off:** Container deployments in later phases must explicitly set `APP_HOST=0.0.0.0`, which is standard 12-factor configuration.
+
+---
+
+## Day 2 Decisions (Transaction Ingestion, Validation, Normalization & Idempotency)
+
+### ED-14: CSV as the MVP Ingestion Format
+- **Decision:** Accept vendor transaction uploads as RFC-4180-style UTF-8 CSV files with a fixed 7-column header order.
+- **Reason:** Every accounting/ERP tool (Tally, SAP, Zoho Books, Excel) exports payment ledgers as CSV, making it simple to inspect, generate synthetic datasets for, and parse with Go's standard library.
+- **Alternative Considered:** JSON array uploads or Excel (`.xlsx`) files.
+- **Trade-Off:** CSV lacks native column data types (requiring strict string parsing for amounts and timestamps) and requires an exact column contract, but avoids external spreadsheet libraries and keeps synthetic datasets human-readable.
+
+### ED-15: Synchronous Bounded Ingestion Over Async Workers
+- **Decision:** Process CSV uploads synchronously inside the HTTP request handler using bounded in-memory buffers (`5 MiB`, `10,000` records, `25s` ingestion timeout, `30s` HTTP read/write timeouts).
+- **Reason:** For MVP batch sizes, synchronous processing gives clients immediate `201`/`200` results with row-level validation feedback without needing job queues, polling UIs, object storage, or background workers.
+- **Alternative Considered:** Uploading files to disk/S3 and processing asynchronously via goroutine workers or a message queue.
+- **Trade-Off:** Large multi-million-row files are intentionally unsupported in the MVP and would need asynchronous chunked ingestion later, but synchronous execution keeps failure handling and transaction boundaries straightforward.
+
+### ED-16: Using Go's Standard `encoding/csv` Package
+- **Decision:** Parse uploaded bytes with `encoding/csv.NewReader` (`FieldsPerRecord = 7`) rather than splitting lines with `strings.Split`.
+- **Reason:** Real-world vendor names frequently contain commas (`"Alpha Supplies, Pvt. Ltd."`), escaped quotes, or embedded newlines inside quoted fields. Manual splitting breaks on quoted commas and miscounts columns.
+- **Alternative Considered:** Manual `strings.Split(line, ",")` or third-party CSV reflection libraries.
+- **Trade-Off:** `encoding/csv` requires explicit index mapping per column, which is slightly verbose for 7 fields, in exchange for zero dependencies and RFC-4180 compliance.
+
+### ED-17: SHA-256 for File-Level Identity
+- **Decision:** Compute a lowercase hex SHA-256 digest (`crypto/sha256`) over the exact raw uploaded file bytes and enforce `UNIQUE (file_hash)` on `ingestion_batches`.
+- **Reason:** SHA-256 is cryptographically collision-resistant and deterministic across identical byte streams regardless of filename or upload time.
+- **Alternative Considered:** MD5, CRC32, or checking only `original_filename`.
+- **Trade-Off:** SHA-256 only catches byte-identical re-uploads (different whitespace or row order produces a new hash), and MD5/CRC32 are weaker/non-cryptographic; cross-file row overlap must still be caught per transaction.
+
+### ED-18: File Hashing Alone Is Insufficient for Row Deduplication
+- **Decision:** Pair SHA-256 `file_hash` idempotency with per-row `UNIQUE (external_transaction_id)` checks inside `transactions`.
+- **Reason:** Finance teams routinely export overlapping date ranges (e.g., `week1.csv` and `week1_and_week2.csv`). Those files have different SHA-256 hashes even though they share many identical transaction IDs.
+- **Alternative Considered:** Relying solely on file-level hashing.
+- **Trade-Off:** Requires per-row uniqueness checking and conflict comparison against PostgreSQL, but guarantees overlapping exports neither duplicate rows nor hide conflicts.
+
+### ED-19: Decimal-String Parsing to `int64` Paise Without Floating Point
+- **Decision:** Parse rupee strings in `ParseAmountMinor` by splitting integer and fractional digits into `int64` paise with explicit overflow checks—never using `float32`/`float64` or `strconv.ParseFloat`.
+- **Reason:** Binary floating-point types cannot represent decimals like `0.10` or `1250.75` exactly and can silently round excessive decimal places.
+- **Alternative Considered:** `strconv.ParseFloat(s, 64)` multiplied by `100`, or adding an external decimal package.
+- **Trade-Off:** Custom string parsing requires handling edge cases (`"100"`, `"100.5"`, `"100.50"`, overflow, negative/scientific rejection) via unit tests, but has zero dependencies and exact precision.
+
+### ED-20: Storing Original and Normalized Invoice References Separately
+- **Decision:** Persist both `invoice_reference` (trimmed original) and `normalized_invoice_reference` (uppercased, whitespace/`-`/`_`/`/` stripped) in separate columns.
+- **Reason:** Normalization can map distinct raw strings (like `INV-101` and `INV/101`) to the same canonical value (`INV101`). Keeping the raw string preserves auditability for analysts while the normalized value enables fast matching.
+- **Alternative Considered:** Overwriting `invoice_reference` with the normalized string, or computing normalization on the fly during queries.
+- **Trade-Off:** Adds one extra `VARCHAR(128)` column per row, which is negligible compared to preserving original evidence and enabling indexed lookups.
+
+### ED-21: Distinguishing Repeated Source Records from Duplicate Business Payments
+- **Decision:** Reject repeated `external_transaction_id` records as `DUPLICATE_SOURCE_RECORD` (or `TRANSACTION_ID_CONFLICT` if financial attributes differ), while accepting distinct `external_transaction_id`s that share vendor, normalized invoice, and amount.
+- **Reason:** Same-ID retries are technical pipeline duplicates, whereas distinct payment IDs (`TXN-DUP-001`, `TXN-DUP-002`) with identical invoice/amount represent potential real duplicate disbursements that Day 3 detection must analyze.
+- **Alternative Considered:** Deduplicating on `(vendor_id, normalized_invoice_reference, amount_minor)` during ingestion.
+- **Trade-Off:** Requires careful identity comparison (`SameFinancialIdentity`) during ingestion, but prevents ingestion from silently hiding actual duplicate payments.
+
+### ED-22: PostgreSQL Unique Constraints for Concurrency Protection
+- **Decision:** Rely on PostgreSQL `UNIQUE (file_hash)` and `UNIQUE (external_transaction_id)` with `INSERT ... ON CONFLICT DO NOTHING` under `READ COMMITTED` isolation, plus deterministic candidate sorting by `external_transaction_id`.
+- **Reason:** Application-level `SELECT`-then-`INSERT` checks race under simultaneous uploads. PostgreSQL's unique index serializes conflicting inserts safely; `READ COMMITTED` lets a blocked concurrent replay read the winning committed batch; and sorting candidates prevents `A->B` vs `B->A` lock-order deadlocks.
+- **Alternative Considered:** Distributed locks (Redis), table locks, or application-level mutexes (which wouldn't scale beyond one process).
+- **Trade-Off:** Consumes an identity sequence value when `ON CONFLICT DO NOTHING` skips an insert (creating harmless gaps in `batch_id`/`id`), in exchange for race-free correctness without external infrastructure.
+
+### ED-23: Single Database Transaction for Batch Consistency
+- **Decision:** Wrap batch creation, accepted `transactions` inserts, and final batch count/status updates inside a single `pgx.Tx` transaction.
+- **Reason:** Guarantees `ingestion_batches` counts (`total_rows`, `accepted_rows`, `rejected_rows`) always match the actual committed `transactions` rows for that batch.
+- **Alternative Considered:** Auto-committing each row independently and updating batch counts afterwards.
+- **Trade-Off:** Holds one transaction open for up to 10,000 row inserts, which is fast locally (`<1s`–few seconds) and avoids half-imported batches if the process crashes midway.
+
+### ED-24: Row-Level Rejection Without Aborting Valid Rows
+- **Decision:** Reject invalid, repeated, or conflicting individual records (`RowError` list capped at 100 items) while still accepting valid rows in the same syntactically valid CSV, and count all rejected categories under `rejected_rows` (`total_rows = accepted_rows + rejected_rows`).
+- **Reason:** Real-world ERP exports often contain a few bad or repeated rows alongside hundreds of valid ones; failing the whole batch over one bad row blocks operational workflows, and reusing `rejected_rows` avoids adding extra Day 2 schema columns.
+- **Alternative Considered:** All-or-nothing rejection on any row error, or adding separate `duplicate_rows` / `conflict_rows` columns.
+- **Trade-Off:** `rejected_rows` aggregates validation, duplicate, and conflict rejections in batch totals, while detailed `errors[].code` explains the exact breakdown on the initial import response.
+
+### ED-25: Complete Rollback on Unexpected Infrastructure Failures
+- **Decision:** Roll back the entire PostgreSQL transaction via `defer tx.Rollback(...)` whenever an unexpected database or context error occurs, rather than committing a partial `'failed'` batch.
+- **Reason:** Partial commits leave ambiguous state and block retries under `UNIQUE (file_hash)`. Rolling back ensures failed imports leave zero residue and remain cleanly retryable.
+- **Alternative Considered:** Persisting a `'failed'` batch row outside the transaction or committing partial rows.
+- **Trade-Off:** Operators inspect server `slog` logs (not `ingestion_batches`) to diagnose unexpected DB outages, which is acceptable for the MVP.
+
+### ED-26: File Size (5 MiB) and Record Count (10,000) Limits
+- **Decision:** Enforce a `5 MiB` CSV payload cap (plus `256 KiB` multipart overhead via `http.MaxBytesReader`) and a `10,000`-row cap, returning HTTP `413 Payload Too Large` when exceeded.
+- **Reason:** Protects the synchronous in-memory Go server from OOM exhaustion or multi-minute request stalls caused by oversized or malicious uploads.
+- **Alternative Considered:** Unbounded `io.ReadAll` or streaming unlimited rows into PostgreSQL.
+- **Trade-Off:** Larger legitimate exports must be split into <=10,000-row batches until async chunked ingestion is built in a future phase.

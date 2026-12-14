@@ -13,6 +13,7 @@ import (
 	"github.com/royalknight71/PayGaurd/backend/internal/config"
 	"github.com/royalknight71/PayGaurd/backend/internal/database"
 	apphttp "github.com/royalknight71/PayGaurd/backend/internal/http"
+	"github.com/royalknight71/PayGaurd/backend/internal/ingestion"
 )
 
 const (
@@ -52,13 +53,16 @@ func run() error {
 
 	logger.Info("postgresql connection pool established")
 
-	router := apphttp.NewRouter(logger, pool)
+	ingestionRepo := ingestion.NewPostgresRepository(pool)
+	ingestionService := ingestion.NewService(ingestionRepo, logger)
+
+	router := apphttp.NewRouter(logger, pool, ingestionService)
 	srv := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 

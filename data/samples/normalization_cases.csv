@@ -1,0 +1,6 @@
+external_transaction_id,vendor_id,vendor_name,invoice_reference,amount,currency,transaction_timestamp
+TXN-NRM-001,VND-401,Nimbus Infra,INV101,1000.00,INR,2026-12-07T09:00:00Z
+TXN-NRM-002,VND-401,Nimbus Infra,INV-101,1000.00,INR,2026-12-07T09:10:00Z
+TXN-NRM-003,VND-401,Nimbus Infra,inv_101,1000.00,INR,2026-12-07T09:20:00Z
+TXN-NRM-004,VND-401,Nimbus Infra,INV 101,1000.00,INR,2026-12-07T09:30:00Z
+TXN-NRM-005,VND-402,Orion Telecom,INV/0042,8450.00,INR,2026-12-07T10:00:00Z

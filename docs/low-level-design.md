@@ -17,24 +17,23 @@ Interfaces in Go are defined **at the consumer only when needed** for decoupling
 
 ## 2. Module Responsibilities
 
-### Implemented in Day 1
+### Implemented in Days 1–2
 
 | Package | Responsibility |
 |---|---|
-| `cmd/server/main.go` | Application entry point: loads config, initializes `slog` logger, opens `pgxpool`, verifies initial DB connectivity with bounded timeout, wires router & HTTP server with timeouts, listens for `SIGINT`/`SIGTERM`, and performs graceful shutdown before closing the DB pool. |
-| `internal/config` | Parses environment variables (`APP_ENV`, `APP_PORT`, `DATABASE_URL`, `LOG_LEVEL`), applies safe defaults for non-sensitive settings, validates required fields/ranges, and returns an immutable `Config` struct. |
+| `cmd/server/main.go` | Application entry point: loads config, initializes `slog` logger, opens `pgxpool`, wires `ingestion.PostgresRepository` and `ingestion.Service`, configures HTTP router & bounded timeouts (`ReadTimeout`/`WriteTimeout: 30s`), listens for `SIGINT`/`SIGTERM`, and performs graceful shutdown before closing the DB pool. |
+| `internal/config` | Parses environment variables (`APP_ENV`, `APP_HOST`, `APP_PORT`, `DATABASE_URL`, `LOG_LEVEL`), applies safe defaults, validates required fields/ranges, and returns a `Config` struct with `LogValue` redaction. |
 | `internal/database` | Creates and configures `pgxpool.Pool`, exposes bounded `Ping(ctx)` health check, and cleanly closes the pool on shutdown. |
-| `internal/http/router.go` | Registers routes on Go's standard `http.ServeMux` (using Go 1.22+ method+path patterns like `GET /health`) and wraps the mux in essential middleware. |
-| `internal/http/middleware` | Implements `Recover` (catches panics, logs error, returns HTTP 500 JSON error) and `RequestLogger` (wraps `http.ResponseWriter` to capture exact status code and logs method, path, status, duration). |
-| `internal/http/response` | Provides lightweight helpers `JSON(w, status, data)` and `Error(w, status, code, message)` ensuring consistent `Content-Type: application/json` headers and uniform error envelopes. |
-| `internal/http/handlers` | Implements `Health` (`GET /health`) and `Ready` (`GET /ready`) using a minimal `Pinger` interface and short context timeout. |
+| `internal/ingestion` | Day 2 ingestion domain and pipeline: `model.go` (domain types, limits, identity comparison), `normalization.go` (SHA-256, exact `ParseAmountMinor` paise parser, `NormalizeInvoiceReference`), `parser.go` (UTF-8/BOM + `encoding/csv` parser), `validation.go` (row field validation & UTC timestamp checks), `service.go` (intra-file policy, deterministic sorting, error capping), and `repository.go` (atomic `pgx.Tx` persistence & conflict handling). |
+| `internal/http/router.go` | Registers `/health`, `/ready`, `POST /api/v1/transactions/import`, and `GET /api/v1/ingestion/batches/{id}` on Go's `http.ServeMux` wrapped in `RequestLogger` and `Recover` middleware. |
+| `internal/http/middleware` | Implements `Recover` and `RequestLogger` using `statusRecorder`. |
+| `internal/http/response` | Provides `JSON(w, status, data)` and `Error(w, status, code, message)` helpers. |
+| `internal/http/handlers` | Implements `Health` (`GET /health`), `Ready` (`GET /ready`), and `IngestionHandler` (`ImportTransactions` with bounded multipart parsing and `GetIngestionBatch`). |
 
-### Planned for Days 2–7 (Documented Only — Not Implemented on Day 1)
+### Planned for Days 3–7 (Documented Only — Not Implemented Yet)
 
 | Planned Module | Phase | Responsibility |
 |---|---|---|
-| **Transaction Ingestion** | Day 2 | Stream-read uploaded CSVs, compute SHA-256 `file_hash`, create `ingestion_batches` row, track `total_rows`, `accepted_rows`, `rejected_rows`, and persist valid rows inside a transaction. |
-| **Transaction Validation & Normalization** | Day 2 | Verify required columns, parse INR decimal strings safely to `int64` paise without `float64` (e.g., string-splitting rupees and paise), enforce `currency == "INR"` and `amount_minor > 0`, and produce `normalized_invoice_reference` (trim, uppercase, strip separators like `-`, `/`, spaces). |
 | **Detection Algorithms** | Days 3–5 | Run exact hash duplicate detection, grouped Levenshtein fuzzy matching, and rule-based anomaly checks against existing `transactions`. |
 | **Risk Scoring** | Day 5 | Combine detector outputs into a `0–100` `risk_score`, derive `severity` (`low`, `medium`, `high`, `critical`), and construct the human-readable `reason` and `detection_details` JSONB payload. |
 | **Alert Management** | Days 3–5 | Insert deduplicated `alerts` rows (defaulting to `status = 'pending'`), query/filter alerts for the API, and link `transaction_id` / `related_transaction_id`. |
