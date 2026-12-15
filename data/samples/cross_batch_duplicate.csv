@@ -1,0 +1,2 @@
+external_transaction_id,vendor_id,vendor_name,invoice_reference,amount,currency,transaction_timestamp
+TXN-CB-001,VND-505,Eastern Office Ltd,inv-5040,3100.00,INR,2026-12-10T15:30:00+05:30

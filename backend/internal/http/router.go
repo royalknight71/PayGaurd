@@ -12,7 +12,7 @@ import (
 const defaultReadinessTimeout = 2 * time.Second
 
 // NewRouter configures HTTP routes and essential middleware for the PayGuard API.
-func NewRouter(logger *slog.Logger, pinger handlers.Pinger, ingestionSvc handlers.IngestionService) http.Handler {
+func NewRouter(logger *slog.Logger, pinger handlers.Pinger, ingestionSvc handlers.IngestionService, detectionSvc handlers.DetectionService) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /health", handlers.Health)
@@ -21,6 +21,10 @@ func NewRouter(logger *slog.Logger, pinger handlers.Pinger, ingestionSvc handler
 	ingestionHandler := handlers.NewIngestionHandler(ingestionSvc, logger)
 	mux.HandleFunc("POST /api/v1/transactions/import", ingestionHandler.ImportTransactions)
 	mux.HandleFunc("GET /api/v1/ingestion/batches/{id}", ingestionHandler.GetIngestionBatch)
+
+	detectionHandler := handlers.NewDetectionHandler(detectionSvc, logger)
+	mux.HandleFunc("POST /api/v1/detection/exact", detectionHandler.RunExactDetection)
+	mux.HandleFunc("GET /api/v1/alerts", detectionHandler.ListAlerts)
 
 	var handler http.Handler = mux
 	handler = middleware.Recover(logger)(handler)

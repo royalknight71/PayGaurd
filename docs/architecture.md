@@ -16,13 +16,13 @@ Application Services
        +-- Transaction Ingestion Module (Day 2)
        |
        +-- Detection Engine (Days 3–5)
-       |      +-- Exact Duplicate Detection (Day 3)
-       |      +-- Fuzzy Matching (Day 4)
-       |      +-- Rule-Based Anomaly Detection (Day 5)
+       |      +-- Exact Duplicate Detection (Day 3 - Implemented)
+       |      +-- Fuzzy Matching (Day 4 - Planned)
+       |      +-- Rule-Based Anomaly Detection (Day 5 - Planned)
        |
-       +-- Risk Scoring Module (Day 5)
+       +-- Risk Scoring Module (Day 5 - Planned)
        |
-       +-- Review and Audit Module (Day 7)
+       +-- Review and Audit Module (Day 7 - Planned)
        |
        v
 PostgreSQL (pgxpool)
@@ -41,13 +41,13 @@ flowchart TB
         Ingest["Transaction Ingestion Module<br/>(CSV Parse, Validate, Normalize) [Day 2]"]
 
         subgraph Detection["Detection & Scoring Engine [Days 3-5]"]
-            Exact["Exact Duplicate Detector<br/>(Canonical Hash) [Day 3]"]
-            Fuzzy["Fuzzy Matcher<br/>(Levenshtein Distance) [Day 4]"]
-            Rules["Rule-Based Anomaly Detector<br/>(Frequency & Amount Rules) [Day 5]"]
-            Scorer["Explainable Risk Scorer [Day 5]"]
+            Exact["Exact Duplicate Detector<br/>(HashMap Composite Key) [Implemented: Day 3]"]
+            Fuzzy["Fuzzy Matcher<br/>(Levenshtein Distance) [Planned: Day 4]"]
+            Rules["Rule-Based Anomaly Detector<br/>(Frequency & Amount Rules) [Planned: Day 5]"]
+            Scorer["Explainable Risk Scorer [Planned: Day 5]"]
         end
 
-        Review["Review, Audit & Reporting Module<br/>[Day 7]"]
+        Review["Review, Audit & Reporting Module<br/>[Planned: Day 7]"]
         DBLayer["Database Pool & Queries (pgx/v5)<br/>[Day 1+]"]
     end
 
@@ -57,25 +57,23 @@ flowchart TB
     Frontend -->|"REST / JSON over HTTP"| Router
     Router --> Health
     Router --> Ingest
+    Router --> Exact
     Router --> Review
-    Ingest --> Exact
-    Ingest --> Fuzzy
-    Ingest --> Rules
-    Exact --> Scorer
-    Fuzzy --> Scorer
-    Rules --> Scorer
+    Exact --> DBLayer
+    Fuzzy -.-> Scorer
+    Rules -.-> Scorer
     Health --> DBLayer
     Ingest --> DBLayer
-    Scorer --> DBLayer
-    Review --> DBLayer
+    Scorer -.-> DBLayer
+    Review -.-> DBLayer
     DBLayer -->|"pgxpool TCP"| DB
 ```
 
 ---
 
-## 2. Implemented vs. Planned Components (Day 2 Status)
+## 2. Implemented vs. Planned Components (Day 3 Status)
 
-| Component | Status (Day 2) | Notes |
+| Component | Status (Day 3) | Notes |
 |---|---|---|
 | **PostgreSQL Schema & SQL Migrations** | **Implemented (Day 1)** | `ingestion_batches`, `transactions`, `alerts`, `audit_logs` tables, constraints, and indexes created via SQL migrations. |
 | **Docker Compose (PostgreSQL)** | **Implemented (Day 1)** | Local PostgreSQL 16 container with health check and named persistent volume. |
@@ -83,8 +81,9 @@ flowchart TB
 | **Database Pool (`pgxpool`)** | **Implemented (Day 1)** | Managed connection pool with bounded startup and readiness ping timeouts (`internal/database`). |
 | **HTTP Server, Middleware & Probes** | **Implemented (Day 1)** | `net/http` server, panic recovery & request logging middleware, JSON response helpers, `/health`, `/ready`, and graceful shutdown. |
 | **Transaction Ingestion Module** | **Implemented (Day 2)** | Multipart CSV upload (`POST /api/v1/transactions/import`), `5 MiB` / `10,000`-row limits, SHA-256 idempotency, paise parsing, invoice normalization, conflict checks, and `GET /api/v1/ingestion/batches/{id}`. |
-| **Detection Engine (Exact, Fuzzy, Rules)** | Planned (Days 3–5) | Exact hash matching, Levenshtein candidate comparison, anomaly rules. |
-| **Risk Scoring Module** | Planned (Day 5) | Deterministic weighted scoring (`0–100`) and severity mapping. |
+| **Exact Duplicate Detection & Alert Listing** | **Implemented (Day 3)** | `internal/detection`, `POST /api/v1/detection/exact`, `GET /api/v1/alerts`, Go HashMap grouping on `DuplicateKey`, canonical unordered pairs, `10,000`-row/`10,000`-pair limits, provisional risk score (`80`/`high`), and PostgreSQL `ON CONFLICT` idempotency. |
+| **Fuzzy Matching (Levenshtein)** | Planned (Day 4) | Grouped Levenshtein invoice similarity detection. |
+| **Rule-Based Anomalies & Risk Scoring** | Planned (Day 5) | Deterministic anomaly rules (`rule_anomaly`) and weighted `0–100` scoring policy. |
 | **React Frontend & Dashboard** | Planned (Day 6) | Dashboard charts (Recharts), transaction/alert tables, CSV upload UI. |
 | **Review Workflow, Audit Logs & Export** | Planned (Day 7) | Alert status transitions, audit trail writes, downloadable CSV/JSON reports. |
 
@@ -111,9 +110,16 @@ flowchart TB
 4. Inside a single PostgreSQL `READ COMMITTED` transaction, `INSERT INTO ingestion_batches ... ON CONFLICT (file_hash) DO NOTHING` creates a batch or detects a replay (`200 OK` with `replayed: true`). New batches insert candidates via `ON CONFLICT (external_transaction_id) DO NOTHING`, classify collisions as `DUPLICATE_SOURCE_RECORD` or `TRANSACTION_ID_CONFLICT`, finalize batch counts, and commit (`201 Created`).
 5. Batch metadata and counts can be queried anytime via `GET /api/v1/ingestion/batches/{id}`.
 
-### Planned Detection Flow (Days 3–5 — Not Yet Implemented)
-1. Once transactions are committed, the Detection Engine will query candidate transactions and run Exact, Fuzzy, and Anomaly detectors.
-2. Triggered findings will pass through the Risk Scoring Module, writing deduplicated `alerts` rows with `status = 'pending'`.
+### Exact Duplicate Detection Flow (Implemented: Day 3)
+1. A client triggers `POST /api/v1/detection/exact` (bounded `25s` context timeout).
+2. `detection.PostgresRepository.LoadTransactionsForDetection` loads up to `10,001` committed rows from `transactions` ordered by `id ASC` in a single query. If `> 10,000` rows exist, the run aborts with HTTP `422` (`DETECTION_TRANSACTION_LIMIT_EXCEEDED`) before persisting anything.
+3. `detection.DetectExactDuplicates` groups transactions in a Go `map[DuplicateKey][]TransactionSnapshot` keyed on `(VendorID, NormalizedInvoiceReference, Currency, AmountMinor)`, ignoring groups of size `< 2`, checking overflow-safe pair counts against the `10,000`-pair cap (`422 DETECTION_PAIR_LIMIT_EXCEEDED`), and emitting canonical unordered pairs (`FirstTransactionID < SecondTransactionID`) sorted deterministically.
+4. `detection.Service` builds explainable `pending` `exact_duplicate` alerts (`risk_score: 80`, `severity: "high"`, structured `detection_details` JSONB) and persists them atomically inside a `READ COMMITTED` PostgreSQL transaction via `INSERT ... ON CONFLICT ... DO NOTHING` targeting `uq_alerts_pair_type`, returning `{status, transactions_scanned, duplicate_groups, candidate_pairs, alerts_created, alerts_already_existing}`.
+5. Analysts or clients retrieve bounded, stably sorted (`id DESC`) alerts via `GET /api/v1/alerts?limit=20&offset=0` (with optional `alert_type` filter).
+
+### Planned Detection Flow (Days 4–5 — Not Yet Implemented)
+1. Fuzzy matching (Day 4) and anomaly rules (Day 5) will extend the detection pipeline with `near_duplicate` and `rule_anomaly` findings.
+2. Day 5's Risk Scoring Module will replace Day 3's provisional `80`/`high` baseline with weighted, policy-driven scoring.
 
 ### Future Manual Review Flow (Day 7)
 1. The React frontend fetches `pending` alerts sorted by risk score/severity.

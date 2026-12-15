@@ -12,6 +12,7 @@ import (
 
 	"github.com/royalknight71/PayGaurd/backend/internal/config"
 	"github.com/royalknight71/PayGaurd/backend/internal/database"
+	"github.com/royalknight71/PayGaurd/backend/internal/detection"
 	apphttp "github.com/royalknight71/PayGaurd/backend/internal/http"
 	"github.com/royalknight71/PayGaurd/backend/internal/ingestion"
 )
@@ -56,7 +57,10 @@ func run() error {
 	ingestionRepo := ingestion.NewPostgresRepository(pool)
 	ingestionService := ingestion.NewService(ingestionRepo, logger)
 
-	router := apphttp.NewRouter(logger, pool, ingestionService)
+	detectionRepo := detection.NewPostgresRepository(pool)
+	detectionService := detection.NewService(detectionRepo, logger)
+
+	router := apphttp.NewRouter(logger, pool, ingestionService, detectionService)
 	srv := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           router,

@@ -1,4 +1,4 @@
-# PayGuard — Engineering Decisions Log (Days 1–2)
+# PayGuard — Engineering Decisions Log (Days 1–3)
 
 This document records the key architectural and technical decisions made across PayGuard. Each entry captures the decision, rationale, alternatives considered, and trade-offs.
 
@@ -163,3 +163,103 @@ This document records the key architectural and technical decisions made across 
 - **Reason:** Protects the synchronous in-memory Go server from OOM exhaustion or multi-minute request stalls caused by oversized or malicious uploads.
 - **Alternative Considered:** Unbounded `io.ReadAll` or streaming unlimited rows into PostgreSQL.
 - **Trade-Off:** Larger legitimate exports must be split into <=10,000-row batches until async chunked ingestion is built in a future phase.
+
+---
+
+## Day 3 Decisions (Exact Duplicate Payment Detection Engine)
+
+### ED-27: Composite Key for Exact Duplicate Matching
+- **Decision:** Define an exact duplicate candidate using the 4-field composite key `(VendorID, NormalizedInvoiceReference, Currency, AmountMinor)`.
+- **Reason:** Two separate payments to the same vendor for the same normalized invoice, currency, and exact paise amount are strong candidates for accidental double payment, whereas differing vendor, invoice, currency, or amount indicates a distinct obligation or belongs to Day 4/5 fuzzy/rule detectors.
+- **Alternative Considered:** Matching only on `(VendorID, NormalizedInvoiceReference)` or adding `transaction_timestamp`.
+- **Trade-Off:** Excluding timestamp catches duplicates days or months apart, at the cost of potential false positives if a vendor legitimately reuses an invoice reference for the same amount much later.
+
+### ED-28: Comparable Go Struct Key Instead of Concatenated Strings
+- **Decision:** Represent the composite key as a comparable Go struct `DuplicateKey` used directly in `map[DuplicateKey][]TransactionSnapshot`.
+- **Reason:** String concatenation (`vendor + "|" + invoice + ...`) breaks if any field contains the delimiter (`"|"`) unless escaping is added, and allocates intermediate strings on every lookup. A Go struct compiles to direct field equality and hashing with zero delimiter ambiguity.
+- **Alternative Considered:** Delimiter-joined string keys or custom SHA-256 hashing of the tuple.
+- **Trade-Off:** All key fields must remain Go-comparable types (strings and `int64`), which already matches the domain model.
+
+### ED-29: HashMap Grouping Over All-Pairs Nested Loops
+- **Decision:** Group transactions into `map[DuplicateKey][]TransactionSnapshot` in $O(N)$ average time and only generate pairs within buckets where `len(group) >= 2`.
+- **Reason:** Brute-force all-pairs comparison requires $N(N-1)/2$ comparisons (nearly 50 million comparisons for $N = 10,000$) even when zero duplicates exist, whereas HashMap grouping scans each transaction once and skips unique buckets immediately.
+- **Alternative Considered:** Nested $O(N^2)$ loop in Go or SQL self-join / `GROUP BY` exclusively.
+- **Trade-Off:** Loads up to 10,000 lightweight `TransactionSnapshot` structs into Go memory, keeping detection logic pure, unit-testable without a DB, and cleanly extensible for Day 4.
+
+### ED-30: Excluding Unique Transaction Identifiers from the Matching Key
+- **Decision:** Exclude both internal `id` and `external_transaction_id` (plus `ingestion_batch_id`, `vendor_name`, raw `invoice_reference`, and `transaction_timestamp`) from `DuplicateKey`.
+- **Reason:** Every distinct payment row in `transactions` has a unique `id` and unique `external_transaction_id` (`uq_transactions_external_id`). Including either unique identifier in `DuplicateKey` would give every row a distinct bucket of size 1, making duplicate payment detection impossible.
+- **Alternative Considered:** Grouping by `external_transaction_id`.
+- **Trade-Off:** Requires tracking internal IDs inside each bucket to prevent self-pairs (`A–A`), which is trivial.
+
+### ED-31: Including Vendor Identity in the Matching Key
+- **Decision:** Include `VendorID` in `DuplicateKey`.
+- **Reason:** Independent vendors frequently issue identical generic invoice numbers such as `INV-001` or `1001` for identical round amounts (e.g., ₹5,000.00). Matching without `VendorID` would generate false duplicates across unrelated suppliers.
+- **Alternative Considered:** Matching on `(NormalizedInvoiceReference, Currency, AmountMinor)` across all vendors.
+- **Trade-Off:** Duplicate payments recorded under two different `vendor_id` aliases for the same real-world company will not match under Day 3 exact detection.
+
+### ED-32: Using Pre-Normalized Invoice References
+- **Decision:** Group on the `normalized_invoice_reference` persisted by Day 2 ingestion rather than raw `invoice_reference` or re-normalizing at detection time.
+- **Reason:** Day 2 already normalizes formatting noise (`INV-9902` and `inv/9902` -> `INV9902`) while preserving leading zeros; reusing the persisted column ensures ingestion and detection apply one consistent policy.
+- **Alternative Considered:** Matching on raw `invoice_reference` or recomputing normalization in SQL/Go during detection.
+- **Trade-Off:** Aggressive separator stripping (`-`, `_`, `/`, whitespace) can occasionally merge distinct invoices (e.g., `INV-10-1` vs `INV-101`), producing explainable candidates that analysts verify during review.
+
+### ED-33: Cross-Batch Detection Across All Supported Transactions
+- **Decision:** Scan across the entire committed `transactions` table (bounded to 10,000 rows) rather than restricting detection to a single `ingestion_batch_id`.
+- **Reason:** Real duplicate payments frequently happen across separate CSV exports (e.g., Monday's upload and Friday's upload); batch-only scanning would miss cross-file duplicates.
+- **Alternative Considered:** Requiring a `batch_id` parameter on `POST /api/v1/detection/exact`.
+- **Trade-Off:** Full-dataset scans hit the `10,000`-row MVP ceiling sooner than single-batch scans, documented as a bounded MVP limit.
+
+### ED-34: Canonical Unordered Candidate Pair Generation
+- **Decision:** Emit each unordered matching pair once with `FirstTransactionID = min(idA, idB)` and `SecondTransactionID = max(idA, idB)`, sorted deterministically by `(FirstTransactionID, SecondTransactionID)`.
+- **Reason:** A matching group of $k$ transactions has $k(k-1)/2$ unordered pairs; emitting both `(A, B)` and `(B, A)` or `(A, A)` would double alert noise. Canonical ascending order also ensures concurrent detection requests acquire PostgreSQL index locks in the same global order.
+- **Alternative Considered:** Emitting directed pairs or star-linking only to the earliest transaction (`A–B`, `A–C` without `B–C`).
+- **Trade-Off:** A group of $k$ transactions generates $O(k^2)$ pair alerts (3 alerts for $k=3$, 6 for $k=4$), mitigated by the candidate pair limit.
+
+### ED-35: Candidate Explosion Protection (10,000-Row and 10,000-Pair Limits)
+- **Decision:** Enforce `MaxTransactionsPerRun = 10,000` (via `LIMIT 10001` DB scan) and `MaxCandidatePairsPerRun = 10,000` (using overflow-safe `CountGroupPairs`), returning HTTP `422` (`DETECTION_TRANSACTION_LIMIT_EXCEEDED` / `DETECTION_PAIR_LIMIT_EXCEEDED`) with zero partial persistence if exceeded.
+- **Reason:** A single matching bucket of size $k$ produces $k(k-1)/2$ pairs (e.g., $k = 1,000 \rightarrow 499,500$ pairs), which could exhaust memory or stall PostgreSQL. Explicit `422` rejection prevents silent truncation or partial alert states.
+- **Alternative Considered:** Silently scanning only the first 10,000 rows or truncating pairs at 10,000.
+- **Trade-Off:** Cumulative tables exceeding 10,000 rows require future SQL `GROUP BY` pre-filtering or cursor/windowed batching.
+
+### ED-36: PostgreSQL Partial Unique Expression Index for Alert Idempotency
+- **Decision:** Rely on PostgreSQL's `uq_alerts_pair_type` (`LEAST`/`GREATEST`, `alert_type`) with targeted `INSERT ... ON CONFLICT (...) WHERE ... DO NOTHING RETURNING id` inside `READ COMMITTED` transactions.
+- **Reason:** Application-level `SELECT`-then-`INSERT` checks race under concurrent requests. PostgreSQL serializes conflicting index entries atomically and detects reversed pairs (`(2, 1)` vs `(1, 2)`) without external locks or Redis.
+- **Alternative Considered:** Pre-fetching all existing alerts into a Go HashMap or using Redis/advisory locks.
+- **Trade-Off:** Skipped `ON CONFLICT DO NOTHING` inserts consume PostgreSQL identity sequence numbers (leaving harmless gaps in `alerts.id`).
+
+### ED-37: Preserving Reviewed Alert State on Reruns
+- **Decision:** Never update or reset existing `alerts` rows when detection is rerun (`ON CONFLICT ... DO NOTHING`).
+- **Reason:** Once an analyst marks an alert `confirmed` or `dismissed` (or adjusts notes/scores), re-running detection must never revert it back to `pending` or wipe human decisions.
+- **Alternative Considered:** `ON CONFLICT DO UPDATE` refreshing `reason`, `risk_score`, or `status`.
+- **Trade-Off:** If an alert's provisional wording changes in a future version, existing alerts keep their historical snapshot at creation time.
+
+### ED-38: Transactional Alert Persistence
+- **Decision:** Persist all new alerts for a detection run inside one `pgx.Tx` (`READ COMMITTED`) transaction.
+- **Reason:** Ensures either all newly discovered alerts commit atomically or unexpected DB errors roll back the entire batch cleanly, leaving previously committed alerts untouched.
+- **Alternative Considered:** Auto-committing each alert independently.
+- **Trade-Off:** Holds one transaction open for up to `MaxCandidatePairsPerRun` inserts (acceptable for MVP bounds).
+
+### ED-39: Bounded Synchronous Detection and Pagination APIs
+- **Decision:** Expose `POST /api/v1/detection/exact` (25s timeout) synchronously and `GET /api/v1/alerts` (`limit` default `20`, max `100`, `offset >= 0`, optional `alert_type`) with `ORDER BY a.id DESC`.
+- **Reason:** For bounded MVP datasets ($\le 10,000$ rows/pairs), synchronous execution returns immediate statistics (`transactions_scanned`, `duplicate_groups`, `candidate_pairs`, `alerts_created`, `alerts_already_existing`) without job tables or polling workers, while bounded pagination protects clients and DB memory.
+- **Alternative Considered:** Background job queue with `202 Accepted` or unbounded `SELECT * FROM alerts`.
+- **Trade-Off:** Multi-hundred-thousand-row datasets would exceed synchronous HTTP timeouts and require async execution later.
+
+### ED-40: Provisional Baseline Risk Score (`80` / `high`)
+- **Decision:** Assign fixed named constants `ProvisionalExactDuplicateRiskScore = 80` and `ProvisionalExactDuplicateSeverity = "high"` for Day 3 exact duplicates, leaving `rule_code` as `NULL`.
+- **Reason:** Satisfies `alerts` schema constraints cleanly while deferring multi-signal weighted risk scoring to Day 5.
+- **Alternative Considered:** Hardcoding an uncalibrated rule engine prematurely on Day 3.
+- **Trade-Off:** All Day 3 exact duplicate alerts share the same baseline score until Day 5 policy scoring is introduced.
+
+### ED-41: Potential Duplicate Alerts Are Not Confirmed Fraud
+- **Decision:** Phrase alert reasons (`"Potential duplicate payment..."`) and API docs explicitly as candidate findings requiring human review (`status = 'pending'`), never as confirmed fraud or financial loss, and do not sum pair amounts into loss totals.
+- **Reason:** Identical attributes can reflect legitimate recurring fees, split invoices, or reused vendor invoice numbers, and summing pairs in groups of $k \ge 3$ double-counts exposure.
+- **Alternative Considered:** Labeling alerts as fraud or summing pair `amount_minor` across alerts.
+- **Trade-Off:** Analysts must triage `pending` alerts manually, and exposure reporting waits for group-level deduplicated aggregation in a later phase.
+
+### ED-42: Per-Package Isolated Integration Test Databases & Strict Cleanup Guards
+- **Decision:** Isolate PostgreSQL integration tests by package using dedicated databases and environment variables (`payguard_ingestion_test` via `PAYGUARD_INGESTION_TEST_DATABASE_URL` for `internal/ingestion`, and `payguard_detection_test` via `PAYGUARD_DETECTION_TEST_DATABASE_URL` for `internal/detection`), guarded by URL allowlist validation and `SELECT current_database()` verification before any `TRUNCATE`.
+- **Reason:** Go's `go test ./...` executes packages concurrently by default; sharing one `payguard_test` database caused parallel `TRUNCATE` calls between `internal/ingestion` and `internal/detection` to wipe each other's fixtures mid-test unless suppressed with `-p 1`. Separate per-package databases eliminate cross-package interference natively while strictly protecting the persistent `payguard` development database.
+- **Alternative Considered:** Relying on `go test -p 1`, adding cross-process PostgreSQL advisory locks, or spinning up per-test containers via `testcontainers-go`.
+- **Trade-Off:** Developers create and migrate two lightweight test databases once in the existing PostgreSQL container, in exchange for zero extra Go dependencies, fast parallel package tests, and strict protection against accidental cleanup of `payguard` or cross-package interference.

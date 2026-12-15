@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/royalknight71/PayGaurd/backend/internal/detection"
 	"github.com/royalknight71/PayGaurd/backend/internal/ingestion"
 )
 
@@ -35,11 +36,26 @@ func (m mockIngestionService) GetBatch(_ context.Context, _ int64) (ingestion.In
 	return m.batch, m.batchErr
 }
 
+type mockDetectionService struct {
+	summary detection.DetectionSummary
+	runErr  error
+	alerts  detection.AlertListResult
+	listErr error
+}
+
+func (m mockDetectionService) RunExactDuplicateDetection(_ context.Context) (detection.DetectionSummary, error) {
+	return m.summary, m.runErr
+}
+
+func (m mockDetectionService) ListAlerts(_ context.Context, _ detection.AlertListQuery) (detection.AlertListResult, error) {
+	return m.alerts, m.listErr
+}
+
 func TestNewRouter_HealthAndReadyRoutes(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	t.Run("health returns 200 even when pinger fails", func(t *testing.T) {
-		router := NewRouter(logger, mockPinger{err: errors.New("db down")}, nil)
+		router := NewRouter(logger, mockPinger{err: errors.New("db down")}, nil, nil)
 		req := httptest.NewRequest(http.MethodGet, "/health", nil)
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
@@ -50,7 +66,7 @@ func TestNewRouter_HealthAndReadyRoutes(t *testing.T) {
 	})
 
 	t.Run("ready returns 200 when pinger succeeds", func(t *testing.T) {
-		router := NewRouter(logger, mockPinger{}, nil)
+		router := NewRouter(logger, mockPinger{}, nil, nil)
 		req := httptest.NewRequest(http.MethodGet, "/ready", nil)
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
@@ -61,7 +77,7 @@ func TestNewRouter_HealthAndReadyRoutes(t *testing.T) {
 	})
 
 	t.Run("ready returns 503 when pinger fails", func(t *testing.T) {
-		router := NewRouter(logger, mockPinger{err: errors.New("db down")}, nil)
+		router := NewRouter(logger, mockPinger{err: errors.New("db down")}, nil, nil)
 		req := httptest.NewRequest(http.MethodGet, "/ready", nil)
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
@@ -72,13 +88,34 @@ func TestNewRouter_HealthAndReadyRoutes(t *testing.T) {
 	})
 
 	t.Run("ingestion batch route is wired", func(t *testing.T) {
-		router := NewRouter(logger, mockPinger{}, mockIngestionService{batch: ingestion.IngestionBatch{ID: 42, Status: ingestion.BatchStatusCompleted}})
+		router := NewRouter(logger, mockPinger{}, mockIngestionService{batch: ingestion.IngestionBatch{ID: 42, Status: ingestion.BatchStatusCompleted}}, nil)
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/ingestion/batches/42", nil)
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+	})
+
+	t.Run("detection exact and alerts routes are wired", func(t *testing.T) {
+		router := NewRouter(logger, mockPinger{}, nil, mockDetectionService{
+			summary: detection.DetectionSummary{Status: detection.DetectionStatusCompleted},
+			alerts:  detection.AlertListResult{Alerts: []detection.Alert{}, Limit: 20, Offset: 0},
+		})
+
+		reqRun := httptest.NewRequest(http.MethodPost, "/api/v1/detection/exact", nil)
+		recRun := httptest.NewRecorder()
+		router.ServeHTTP(recRun, reqRun)
+		if recRun.Code != http.StatusOK {
+			t.Fatalf("POST /api/v1/detection/exact: expected 200, got %d", recRun.Code)
+		}
+
+		reqList := httptest.NewRequest(http.MethodGet, "/api/v1/alerts", nil)
+		recList := httptest.NewRecorder()
+		router.ServeHTTP(recList, reqList)
+		if recList.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/alerts: expected 200, got %d", recList.Code)
 		}
 	})
 }
