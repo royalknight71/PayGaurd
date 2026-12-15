@@ -17,21 +17,70 @@ import (
 	"github.com/royalknight71/PayGaurd/backend/internal/database"
 )
 
+const (
+	ingestionTestDBEnvVar   = "PAYGUARD_INGESTION_TEST_DATABASE_URL"
+	expectedIngestionTestDB = "payguard_ingestion_test"
+)
+
+func verifyAllowedIngestionTestDBName(dbName string) error {
+	if dbName == "" || dbName == "payguard" || dbName != expectedIngestionTestDB {
+		return fmt.Errorf("refusing destructive test cleanup on database %q: %s must target exact allowlisted database %q", dbName, ingestionTestDBEnvVar, expectedIngestionTestDB)
+	}
+	return nil
+}
+
+func validateIsolatedIngestionTestDSN(rawDSN string) (string, error) {
+	trimmed := strings.TrimSpace(rawDSN)
+	if trimmed == "" {
+		return "", fmt.Errorf("%s is empty", ingestionTestDBEnvVar)
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid %s format", ingestionTestDBEnvVar)
+	}
+	if parsed.Scheme != "postgres" && parsed.Scheme != "postgresql" {
+		return "", fmt.Errorf("%s must use postgres or postgresql scheme (got %q)", ingestionTestDBEnvVar, parsed.Scheme)
+	}
+	if parsed.Host == "" {
+		return "", fmt.Errorf("%s must include a database host", ingestionTestDBEnvVar)
+	}
+	dbName := strings.TrimPrefix(parsed.Path, "/")
+	if err := verifyAllowedIngestionTestDBName(dbName); err != nil {
+		return "", err
+	}
+	return dbName, nil
+}
+
+func resetIsolatedIngestionTestTables(ctx context.Context, pool *pgxpool.Pool) error {
+	var actualDBName string
+	if err := pool.QueryRow(ctx, "SELECT current_database()").Scan(&actualDBName); err != nil {
+		return fmt.Errorf("verify connected database name: %w", err)
+	}
+	if err := verifyAllowedIngestionTestDBName(actualDBName); err != nil {
+		return err
+	}
+
+	var txnsRegClass *string
+	if err := pool.QueryRow(ctx, "SELECT to_regclass('public.transactions')").Scan(&txnsRegClass); err != nil || txnsRegClass == nil {
+		return fmt.Errorf("test database %q is missing required transactions table (apply migrations 000001 and 000002 first): %v", actualDBName, err)
+	}
+
+	if _, err := pool.Exec(ctx, "TRUNCATE TABLE alerts, audit_logs, transactions, ingestion_batches RESTART IDENTITY CASCADE"); err != nil {
+		return fmt.Errorf("reset test database tables: %w", err)
+	}
+	return nil
+}
+
 func setupIntegrationTestDB(t *testing.T) (*pgxpool.Pool, *PostgresRepository, *Service) {
 	t.Helper()
 
-	dsn := strings.TrimSpace(os.Getenv("PAYGUARD_TEST_DATABASE_URL"))
+	dsn := strings.TrimSpace(os.Getenv(ingestionTestDBEnvVar))
 	if dsn == "" {
-		t.Skip("PAYGUARD_TEST_DATABASE_URL is not set; skipping PostgreSQL integration test")
+		t.Skipf("%s is not set; skipping PostgreSQL integration test", ingestionTestDBEnvVar)
 	}
 
-	parsed, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatalf("invalid PAYGUARD_TEST_DATABASE_URL: %v", err)
-	}
-	dbName := strings.TrimPrefix(parsed.Path, "/")
-	if dbName == "" || dbName == "payguard" {
-		t.Fatalf("refusing to run destructive integration tests against non-isolated database %q", dbName)
+	if _, err := validateIsolatedIngestionTestDSN(dsn); err != nil {
+		t.Fatal(err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -39,18 +88,55 @@ func setupIntegrationTestDB(t *testing.T) (*pgxpool.Pool, *PostgresRepository, *
 
 	pool, err := database.NewPool(ctx, dsn)
 	if err != nil {
-		t.Fatalf("failed to connect to test database: %v", err)
+		t.Fatalf("failed to connect to isolated ingestion test database: %v", err)
 	}
 	t.Cleanup(pool.Close)
 
-	if _, err := pool.Exec(ctx, "TRUNCATE TABLE alerts, audit_logs, transactions, ingestion_batches RESTART IDENTITY CASCADE"); err != nil {
-		t.Fatalf("failed to reset test database tables: %v", err)
+	if err := resetIsolatedIngestionTestTables(ctx, pool); err != nil {
+		t.Fatal(err)
 	}
 
 	repo := NewPostgresRepository(pool)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	svc := NewService(repo, logger)
 	return pool, repo, svc
+}
+
+func TestValidateIsolatedIngestionTestDSN(t *testing.T) {
+	tests := []struct {
+		name    string
+		dsn     string
+		wantErr bool
+	}{
+		{name: "valid allowlisted ingestion test DB", dsn: "postgres://payguard:secret_pw@127.0.0.1:5433/payguard_ingestion_test?sslmode=disable", wantErr: false},
+		{name: "rejects empty dsn", dsn: "", wantErr: true},
+		{name: "rejects persistent payguard DB", dsn: "postgres://payguard:secret_pw@127.0.0.1:5433/payguard?sslmode=disable", wantErr: true},
+		{name: "rejects detection test DB", dsn: "postgres://payguard:secret_pw@127.0.0.1:5433/payguard_detection_test?sslmode=disable", wantErr: true},
+		{name: "rejects generic test DB", dsn: "postgres://payguard:secret_pw@127.0.0.1:5433/payguard_test?sslmode=disable", wantErr: true},
+		{name: "rejects missing db name", dsn: "postgres://payguard:secret_pw@127.0.0.1:5433/", wantErr: true},
+		{name: "rejects wrong scheme", dsn: "mysql://payguard:secret_pw@127.0.0.1:5433/payguard_ingestion_test", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := validateIsolatedIngestionTestDSN(tc.dsn)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %s, got db=%q", tc.name, got)
+				}
+				if strings.Contains(err.Error(), "secret_pw") {
+					t.Fatalf("error leaked password: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != expectedIngestionTestDB {
+				t.Fatalf("expected %q, got %q", expectedIngestionTestDB, got)
+			}
+		})
+	}
 }
 
 func TestPostgresIntegration_ValidMixedDuplicateConflictAndReplay(t *testing.T) {

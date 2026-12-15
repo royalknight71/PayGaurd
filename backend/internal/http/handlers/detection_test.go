@@ -1,0 +1,292 @@
+package handlers
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/royalknight71/PayGaurd/backend/internal/detection"
+)
+
+type fakeDetectionService struct {
+	runFn  func(ctx context.Context) (detection.DetectionSummary, error)
+	listFn func(ctx context.Context, query detection.AlertListQuery) (detection.AlertListResult, error)
+}
+
+func (f *fakeDetectionService) RunExactDuplicateDetection(ctx context.Context) (detection.DetectionSummary, error) {
+	return f.runFn(ctx)
+}
+
+func (f *fakeDetectionService) ListAlerts(ctx context.Context, query detection.AlertListQuery) (detection.AlertListResult, error) {
+	return f.listFn(ctx, query)
+}
+
+func TestDetectionHandler_RunExactDetection(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("success returns 200 with detection summary", func(t *testing.T) {
+		svc := &fakeDetectionService{
+			runFn: func(ctx context.Context) (detection.DetectionSummary, error) {
+				if _, ok := ctx.Deadline(); !ok {
+					t.Error("expected bounded context deadline")
+				}
+				return detection.DetectionSummary{
+					Status:                detection.DetectionStatusCompleted,
+					TransactionsScanned:   11,
+					DuplicateGroups:       2,
+					CandidatePairs:        2,
+					AlertsCreated:         2,
+					AlertsAlreadyExisting: 0,
+				}, nil
+			},
+		}
+
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/detection/exact", nil)
+		rec := httptest.NewRecorder()
+		h.RunExactDetection(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+
+		var got detection.DetectionSummary
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("invalid json: %v", err)
+		}
+		if got.TransactionsScanned != 11 || got.AlertsCreated != 2 || got.Status != "completed" {
+			t.Fatalf("unexpected summary: %+v", got)
+		}
+	})
+
+	t.Run("zero-result detection returns 200", func(t *testing.T) {
+		svc := &fakeDetectionService{
+			runFn: func(_ context.Context) (detection.DetectionSummary, error) {
+				return detection.DetectionSummary{
+					Status: detection.DetectionStatusCompleted,
+				}, nil
+			},
+		}
+
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/detection/exact", nil)
+		rec := httptest.NewRecorder()
+		h.RunExactDetection(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+	})
+
+	t.Run("detection limit error maps to 422", func(t *testing.T) {
+		svc := &fakeDetectionService{
+			runFn: func(_ context.Context) (detection.DetectionSummary, error) {
+				return detection.DetectionSummary{}, &detection.LimitError{
+					HTTPStatus: http.StatusUnprocessableEntity,
+					Code:       detection.ErrCodePairLimitExceeded,
+					Message:    "Generated exact duplicate candidate pairs exceed maximum supported limit of 10000 pairs per run",
+				}
+			},
+		}
+
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/detection/exact", nil)
+		rec := httptest.NewRecorder()
+		h.RunExactDetection(rec, req)
+
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("expected 422, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), detection.ErrCodePairLimitExceeded) {
+			t.Fatalf("expected error code in body, got %s", rec.Body.String())
+		}
+	})
+
+	t.Run("unexpected error returns sanitized 500", func(t *testing.T) {
+		svc := &fakeDetectionService{
+			runFn: func(_ context.Context) (detection.DetectionSummary, error) {
+				return detection.DetectionSummary{}, errors.New("ERROR: relation \"alerts\" does not exist (SQLSTATE 42P01)")
+			},
+		}
+
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/detection/exact", nil)
+		rec := httptest.NewRecorder()
+		h.RunExactDetection(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500, got %d", rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "SQLSTATE") || strings.Contains(rec.Body.String(), "42P01") {
+			t.Fatalf("raw SQL error leaked to client: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("nil service returns 503", func(t *testing.T) {
+		h := NewDetectionHandler(nil, logger)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/detection/exact", nil)
+		rec := httptest.NewRecorder()
+		h.RunExactDetection(rec, req)
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503, got %d", rec.Code)
+		}
+	})
+}
+
+func TestDetectionHandler_ListAlerts(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("returns 200 with populated alerts", func(t *testing.T) {
+		relID := int64(9)
+		relExt := "TXN-DUP-002"
+		now := time.Date(2026, 12, 15, 5, 0, 0, 0, time.UTC)
+
+		svc := &fakeDetectionService{
+			listFn: func(_ context.Context, q detection.AlertListQuery) (detection.AlertListResult, error) {
+				if q.Limit != 20 || q.Offset != 0 || q.AlertType != "" {
+					t.Errorf("unexpected default query: %+v", q)
+				}
+				return detection.AlertListResult{
+					Alerts: []detection.Alert{
+						{
+							ID:                           1,
+							AlertType:                    detection.AlertTypeExactDuplicate,
+							TransactionID:                8,
+							RelatedTransactionID:         &relID,
+							ExternalTransactionID:        "TXN-DUP-001",
+							RelatedExternalTransactionID: &relExt,
+							RiskScore:                    80,
+							Severity:                     "high",
+							Status:                       "pending",
+							Reason:                       detection.ExactDuplicateAlertReason,
+							DetectionDetails:             json.RawMessage(`{"algorithm":"hashmap_exact_match"}`),
+							CreatedAt:                    now,
+							UpdatedAt:                    now,
+						},
+					},
+					Limit:  q.Limit,
+					Offset: q.Offset,
+				}, nil
+			},
+		}
+
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/alerts", nil)
+		rec := httptest.NewRecorder()
+		h.ListAlerts(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"TXN-DUP-001"`) {
+			t.Fatalf("expected external transaction id in body: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("empty alert list serializes empty array not null", func(t *testing.T) {
+		svc := &fakeDetectionService{
+			listFn: func(_ context.Context, q detection.AlertListQuery) (detection.AlertListResult, error) {
+				return detection.AlertListResult{
+					Alerts: []detection.Alert{},
+					Limit:  q.Limit,
+					Offset: q.Offset,
+				}, nil
+			},
+		}
+
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/alerts", nil)
+		rec := httptest.NewRecorder()
+		h.ListAlerts(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), `"alerts":[]`) {
+			t.Fatalf("expected empty alerts JSON array, got %s", rec.Body.String())
+		}
+	})
+
+	t.Run("accepts valid pagination and alert_type filter", func(t *testing.T) {
+		svc := &fakeDetectionService{
+			listFn: func(_ context.Context, q detection.AlertListQuery) (detection.AlertListResult, error) {
+				if q.Limit != 50 || q.Offset != 10 || q.AlertType != detection.AlertTypeExactDuplicate {
+					t.Errorf("unexpected parsed query: %+v", q)
+				}
+				return detection.AlertListResult{Alerts: []detection.Alert{}, Limit: q.Limit, Offset: q.Offset}, nil
+			},
+		}
+
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/alerts?limit=50&offset=10&alert_type=exact_duplicate", nil)
+		rec := httptest.NewRecorder()
+		h.ListAlerts(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("rejects invalid pagination parameters with 400", func(t *testing.T) {
+		h := NewDetectionHandler(&fakeDetectionService{}, logger)
+		invalidURLs := []string{
+			"/api/v1/alerts?limit=-1",
+			"/api/v1/alerts?limit=0",
+			"/api/v1/alerts?limit=101",
+			"/api/v1/alerts?limit=abc",
+			"/api/v1/alerts?offset=-1",
+			"/api/v1/alerts?offset=xyz",
+		}
+		for _, target := range invalidURLs {
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			rec := httptest.NewRecorder()
+			h.ListAlerts(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("%s: expected 400, got %d (%s)", target, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("rejects unsupported alert_type filter with 400", func(t *testing.T) {
+		h := NewDetectionHandler(&fakeDetectionService{}, logger)
+		for _, target := range []string{"/api/v1/alerts?alert_type=fraud", "/api/v1/alerts?alert_type="} {
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			rec := httptest.NewRecorder()
+			h.ListAlerts(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("%s: expected 400, got %d", target, rec.Code)
+			}
+			if !strings.Contains(rec.Body.String(), detection.ErrCodeInvalidAlertType) {
+				t.Errorf("%s: expected error code %s, got %s", target, detection.ErrCodeInvalidAlertType, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("unexpected error returns sanitized 500", func(t *testing.T) {
+		svc := &fakeDetectionService{
+			listFn: func(_ context.Context, _ detection.AlertListQuery) (detection.AlertListResult, error) {
+				return detection.AlertListResult{}, errors.New("dial tcp 127.0.0.1:5433: i/o timeout")
+			},
+		}
+
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/alerts", nil)
+		rec := httptest.NewRecorder()
+		h.ListAlerts(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500, got %d", rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "5433") {
+			t.Fatalf("raw DB error leaked to client: %s", rec.Body.String())
+		}
+	})
+}

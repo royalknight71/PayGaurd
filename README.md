@@ -14,31 +14,29 @@ PayGuard addresses this by ingesting vendor payment records, normalizing monetar
 
 ---
 
-## Current Implementation Status (Day 2)
+## Current Implementation Status (Day 3)
 
-PayGuard is being built incrementally over a 9-day roadmap. **Days 1 and 2 are implemented.** Duplicate payment detection, fuzzy matching, risk scoring, and dashboard UI are **not implemented yet** (scheduled for Days 3–9).
+PayGuard is being built incrementally over a 9-day roadmap. **Days 1, 2, and 3 are implemented.** Fuzzy matching, rule-based anomaly detection, configurable risk scoring, manual alert review, and the React dashboard UI are **not implemented yet** (scheduled for Days 4–9).
 
-### Implemented (Days 1–2)
+### Implemented (Days 1–3)
 - **Day 1 Foundation:**
   - Financial domain fundamentals, requirements, HLD, LLD, database design, engineering decision log, and Day 1 interview learning notes under `docs/`
   - Versioned PostgreSQL 16 schema migrations (`000001_initial_schema.*` and `000002_alert_deduplication_and_rules.*`) and `docker-compose.yml`
   - Go (`go1.27.1`) modular monolith (`backend/`) with validated env config (`internal/config`), `log/slog` structured logging, `pgxpool` (`internal/database`), `net/http` router, JSON response helpers, request logging & panic recovery middleware, `GET /health`, `GET /ready`, and graceful shutdown
 - **Day 2 Transaction Ingestion Pipeline (`internal/ingestion`, `internal/http/handlers/ingestion.go`):**
   - Multipart CSV upload (`POST /api/v1/transactions/import`) and batch retrieval (`GET /api/v1/ingestion/batches/{id}`)
-  - File size (`5 MiB`) and record count (`10,000` records) limits with `413 Payload Too Large` enforcement
-  - UTF-8 validation, optional UTF-8 BOM handling, and strict header/column parsing via `encoding/csv`
-  - Exact decimal-string financial amount parsing to `int64` paise without floating-point arithmetic
-  - Deterministic invoice reference normalization (trim, uppercase, strip whitespace/`-`/`_`/`/`) while preserving original references and leading zeros
-  - RFC3339 timezone-aware timestamp validation, UTC normalization, and microsecond precision enforcement compatible with PostgreSQL `TIMESTAMPTZ`
-  - SHA-256 `file_hash` computation and transactional PostgreSQL file-level idempotency (`200 OK` with `replayed: true`)
-  - Repeated source record (`DUPLICATE_SOURCE_RECORD`) and conflicting transaction ID (`TRANSACTION_ID_CONFLICT`) detection, while preserving distinct payment IDs sharing identical business attributes for Day 3 detection
-  - Row-level rejection reporting (capped at `100` items with `errors_truncated`) and atomic PostgreSQL batch persistence
-  - Synthetic test CSV datasets under `data/samples/` and unit + PostgreSQL integration tests
+  - File size (`5 MiB`) and record count (`10,000` records) limits, UTF-8/BOM parsing (`encoding/csv`), exact `int64` paise parsing, invoice normalization, SHA-256 `file_hash` idempotency, and conflict classification (`DUPLICATE_SOURCE_RECORD`, `TRANSACTION_ID_CONFLICT`)
+- **Day 3 Exact Duplicate Payment Detection Engine (`internal/detection`, `internal/http/handlers/detection.go`):**
+  - Composite matching key (`DuplicateKey`: `VendorID`, `NormalizedInvoiceReference`, `Currency`, `AmountMinor`) grouped via Go HashMap (`map[DuplicateKey][]TransactionSnapshot`) across all committed batches
+  - Canonical unordered pair generation (`FirstTransactionID < SecondTransactionID`) with self-pair prevention and deterministic sorting
+  - Candidate explosion protection (`MaxTransactionsPerRun = 10,000`, `MaxCandidatePairsPerRun = 10,000`, overflow-safe `CountGroupPairs`, HTTP `422` rejection without partial persistence)
+  - Explainable `exact_duplicate` alerts (`status = 'pending'`, provisional `risk_score = 80`, `severity = 'high'`, structured `detection_details` JSONB)
+  - Transactional PostgreSQL persistence with `INSERT ... ON CONFLICT ... DO NOTHING` targeting `uq_alerts_pair_type`, guaranteeing idempotency across reruns and concurrent requests while preserving reviewed (`confirmed`/`dismissed`) alert states
+  - REST endpoints: `POST /api/v1/detection/exact` and bounded `GET /api/v1/alerts` (`limit`, `offset`, `alert_type`)
 
-### Planned Features (Days 3–9)
-- **Day 3:** Hash-based exact duplicate detection
-- **Day 4:** Levenshtein distance-based fuzzy near-duplicate matching
-- **Day 5:** Rule-based anomaly detection and explainable risk scoring (`0–100`)
+### Planned Features (Days 4–9)
+- **Day 4:** Levenshtein distance-based fuzzy near-duplicate matching (`near_duplicate`)
+- **Day 5:** Rule-based anomaly detection (`rule_anomaly`) and explainable weighted risk scoring (`0–100`)
 - **Day 6:** React + TypeScript + Tailwind CSS + Recharts analytics dashboard (`frontend/`)
 - **Day 7:** Manual exception review workflow, audit trail logging, and downloadable reports
 - **Day 8:** Synthetic dataset evaluation, integration testing, and performance benchmarking
@@ -63,21 +61,21 @@ PayGuard is being built incrementally over a 9-day roadmap. **Days 1 and 2 are i
 React Dashboard (Day 6+)
        |
        v
-Go REST API (net/http) [Days 1–2]
+Go REST API (net/http) [Days 1–3]
        |
        v
 Application Services
        |
        +-- Transaction Ingestion Module [Day 2]
        +-- Detection Engine (Days 3–5)
-       |      +-- Exact Duplicate Detection
-       |      +-- Fuzzy Matching
-       |      +-- Rule-Based Anomaly Detection
+       |      +-- Exact Duplicate Detection [Day 3]
+       |      +-- Fuzzy Matching (Day 4)
+       |      +-- Rule-Based Anomaly Detection (Day 5)
        +-- Risk Scoring Module (Day 5)
        +-- Review and Audit Module (Day 7)
        |
        v
-PostgreSQL 16 (pgxpool) [Days 1–2]
+PostgreSQL 16 (pgxpool) [Days 1–3]
 ```
 
 See [docs/architecture.md](docs/architecture.md), [docs/low-level-design.md](docs/low-level-design.md), and [docs/database-design.md](docs/database-design.md) for details.
@@ -143,7 +141,27 @@ PayGuard hashes the exact uploaded CSV bytes using SHA-256 (`ingestion_batches.f
 
 ---
 
-## REST API Endpoints (Days 1–2)
+## Exact Duplicate Payment Detection Engine (Day 3)
+
+### Definition & Composite Matching Key
+Two persisted transactions are flagged as an exact duplicate candidate pair when they have **distinct internal `id`s** (and distinct `external_transaction_id`s) and identical values for:
+- `vendor_id`
+- `normalized_invoice_reference` (pre-normalized during Day 2 ingestion)
+- `currency` (`INR`)
+- `amount_minor` (`BIGINT` integer paise)
+
+`id`, `external_transaction_id`, `ingestion_batch_id`, `vendor_name`, raw `invoice_reference`, and `transaction_timestamp` are intentionally excluded so duplicates imported across separate CSV batches or with differing invoice formatting still group together.
+
+### Algorithm, Pair Generation & Safety Limits
+- **HashMap Grouping (`internal/detection/exact.go`):** Transactions are grouped into `map[DuplicateKey][]TransactionSnapshot` using a comparable Go struct (avoiding delimiter-concatenation bugs).
+- **Unordered Candidate Pairs:** Groups with `< 2` rows are skipped. A matching group of size $k$ produces $k(k-1)/2$ canonical pairs (`FirstTransactionID < SecondTransactionID`), sorted deterministically by `(FirstTransactionID, SecondTransactionID)` with self-pairs prevented.
+- **Safety Limits:** Bounded to `10,000` scanned transactions (`DETECTION_TRANSACTION_LIMIT_EXCEEDED`, HTTP `422`) and `10,000` candidate pairs (`DETECTION_PAIR_LIMIT_EXCEEDED`, HTTP `422`), verified before partial persistence.
+- **Provisional Risk Score Policy:** Day 3 exact duplicate alerts receive baseline constants `risk_score = 80`, `severity = "high"`, `status = "pending"`, and `rule_code = NULL`. These are provisional placeholders—**not** fraud probabilities—and exact matches represent *potential duplicate payments* requiring manual review, not confirmed fraud.
+- **Idempotency & Concurrency:** Alerts are written in a single `READ COMMITTED` transaction via `INSERT ... ON CONFLICT ... DO NOTHING` targeting PostgreSQL's `uq_alerts_pair_type` partial unique index (`LEAST`/`GREATEST`), preventing duplicate or reversed-order alerts and preserving existing `confirmed`/`dismissed` review statuses.
+
+---
+
+## REST API Endpoints (Days 1–3)
 
 ### 1. Health & Readiness (Day 1)
 - `GET /health` -> `200`: `{"status":"ok","service":"payguard"}`
@@ -204,6 +222,75 @@ PayGuard hashes the exact uploaded CSV bytes using SHA-256 (`ingestion_batches.f
 ```
 Returns `400` for non-positive/non-integer IDs and `404` when the batch does not exist.
 
+### 4. Trigger Exact Duplicate Detection (Day 3)
+`POST /api/v1/detection/exact` (no request body required)
+
+**First Run Response (`200 OK`):**
+```json
+{
+  "status": "completed",
+  "transactions_scanned": 11,
+  "duplicate_groups": 2,
+  "candidate_pairs": 2,
+  "alerts_created": 2,
+  "alerts_already_existing": 0
+}
+```
+
+**Repeated Run Response (`200 OK`):**
+```json
+{
+  "status": "completed",
+  "transactions_scanned": 11,
+  "duplicate_groups": 2,
+  "candidate_pairs": 2,
+  "alerts_created": 0,
+  "alerts_already_existing": 2
+}
+```
+Returns `422` (`DETECTION_TRANSACTION_LIMIT_EXCEEDED` or `DETECTION_PAIR_LIMIT_EXCEEDED`) if safety limits are exceeded, or `500` on unexpected internal errors.
+
+### 5. List Alerts (Day 3)
+`GET /api/v1/alerts?limit=20&offset=0` (optional `alert_type`: `exact_duplicate`, `near_duplicate`, or `rule_anomaly`)
+
+**Response (`200 OK`):**
+```json
+{
+  "alerts": [
+    {
+      "id": 1,
+      "alert_type": "exact_duplicate",
+      "transaction_id": 8,
+      "related_transaction_id": 9,
+      "external_transaction_id": "TXN-DUP-001",
+      "related_external_transaction_id": "TXN-DUP-002",
+      "risk_score": 80,
+      "severity": "high",
+      "status": "pending",
+      "reason": "Potential duplicate payment: both transactions share the same vendor, normalized invoice reference, currency, and payment amount.",
+      "detection_details": {
+        "algorithm": "hashmap_exact_match",
+        "amount_minor": 2500000,
+        "currency": "INR",
+        "matched_fields": [
+          "vendor_id",
+          "normalized_invoice_reference",
+          "currency",
+          "amount_minor"
+        ],
+        "normalized_invoice_reference": "INV8801",
+        "vendor_id": "VND-301"
+      },
+      "created_at": "2026-12-15T05:27:13.448183Z",
+      "updated_at": "2026-12-15T05:27:13.448183Z"
+    }
+  ],
+  "limit": 20,
+  "offset": 0
+}
+```
+Returns `400` (`INVALID_LIMIT`, `INVALID_OFFSET`, `INVALID_ALERT_TYPE`) for invalid query parameters (`limit` must be `1..100`, `offset >= 0`).
+
 ---
 
 ## Synthetic Sample Datasets (`data/samples/`)
@@ -215,6 +302,8 @@ Returns `400` for non-positive/non-integer IDs and `404` when the batch does not
 | [duplicate_payment_candidates.csv](data/samples/duplicate_payment_candidates.csv) | Distinct `TXN-DUP-*` IDs with identical `(vendor_id, normalized_invoice_reference, amount_minor, currency)` for Day 3 detection | `total_rows: 4`, `accepted_rows: 4`, `rejected_rows: 0` |
 | [normalization_cases.csv](data/samples/normalization_cases.csv) | Invoice formatting variants (`INV101`, `INV-101`, `inv_101`, `INV 101`, `INV/0042`) | `total_rows: 5`, `accepted_rows: 5`, `rejected_rows: 0` |
 | [malformed_transactions.csv](data/samples/malformed_transactions.csv) | Unclosed CSV quote and extra column | HTTP `400` (`MALFORMED_CSV`), zero rows persisted |
+| [detection_scenarios.csv](data/samples/detection_scenarios.csv) | Different vendors (`VND-501`/`VND-502`), different amounts (`12000`/`12500`), 3-way matching group (`VND-504` -> 3 pairs), and cross-batch seed (`TXN-SCN-008`) | `8` accepted rows; `1` duplicate group (`3` pairs) internally |
+| [cross_batch_duplicate.csv](data/samples/cross_batch_duplicate.csv) | Single transaction (`TXN-CB-001`) matching `TXN-SCN-008` in a separate batch | `1` accepted row; `1` cross-batch exact duplicate pair when combined with `detection_scenarios.csv` |
 
 ---
 
@@ -263,10 +352,13 @@ curl.exe "http://127.0.0.1:18080/health"
 curl.exe "http://127.0.0.1:18080/ready"
 curl.exe -X POST "http://127.0.0.1:18080/api/v1/transactions/import" -F "file=@data/samples/valid_transactions.csv"
 curl.exe "http://127.0.0.1:18080/api/v1/ingestion/batches/1"
+curl.exe -X POST "http://127.0.0.1:18080/api/v1/detection/exact"
+curl.exe "http://127.0.0.1:18080/api/v1/alerts?limit=20&offset=0"
 ```
 
 ### 4. Run Automated Tests & Checks
 
+#### Unit Tests (No Database Required)
 ```powershell
 cd backend
 go fmt ./...
@@ -277,11 +369,30 @@ go test -race -count=1 ./...
 go build ./...
 ```
 
-To run the PostgreSQL integration tests against an isolated disposable database (never against the persistent development database):
+#### Isolated PostgreSQL Integration Tests (Parallel-Safe)
+PayGuard separates the **persistent development database** (`payguard`, which stores your local API/manual verification data and is never truncated by tests) from **disposable per-package integration test databases**:
+- `payguard_ingestion_test` (`PAYGUARD_INGESTION_TEST_DATABASE_URL`) — used exclusively by `internal/ingestion` integration tests.
+- `payguard_detection_test` (`PAYGUARD_DETECTION_TEST_DATABASE_URL`) — used exclusively by `internal/detection` integration tests.
 
+**Safety Guard:** Before running any `TRUNCATE`, each integration harness requires its package-specific environment variable (never falling back to `DATABASE_URL`), parses and allowlists the exact expected database name, and re-verifies `SELECT current_database()` from PostgreSQL itself—refusing to execute destructive cleanup against `payguard` or any other non-allowlisted database.
+
+1. Create both isolated test databases and apply existing migrations (`000001` and `000002`):
 ```powershell
-$env:PAYGUARD_TEST_DATABASE_URL="postgres://payguard:local_dev_password@127.0.0.1:5433/payguard_test?sslmode=disable"
-go test -count=1 -v ./internal/ingestion -run TestPostgresIntegration
+docker exec payguard-postgres psql -U payguard -d postgres -c "CREATE DATABASE payguard_ingestion_test;" -c "CREATE DATABASE payguard_detection_test;"
+Get-Content backend/migrations/000001_initial_schema.up.sql -Raw | docker exec -i payguard-postgres psql -U payguard -d payguard_ingestion_test -v ON_ERROR_STOP=1
+Get-Content backend/migrations/000002_alert_deduplication_and_rules.up.sql -Raw | docker exec -i payguard-postgres psql -U payguard -d payguard_ingestion_test -v ON_ERROR_STOP=1
+Get-Content backend/migrations/000001_initial_schema.up.sql -Raw | docker exec -i payguard-postgres psql -U payguard -d payguard_detection_test -v ON_ERROR_STOP=1
+Get-Content backend/migrations/000002_alert_deduplication_and_rules.up.sql -Raw | docker exec -i payguard-postgres psql -U payguard -d payguard_detection_test -v ON_ERROR_STOP=1
+```
+
+2. Configure both test-only environment variables (replace `<POSTGRES_PASSWORD>` with your local container password from `.env`) and run the complete test suite and race detector in parallel:
+```powershell
+cd backend
+$env:PAYGUARD_INGESTION_TEST_DATABASE_URL="postgres://payguard:<POSTGRES_PASSWORD>@127.0.0.1:5433/payguard_ingestion_test?sslmode=disable"
+$env:PAYGUARD_DETECTION_TEST_DATABASE_URL="postgres://payguard:<POSTGRES_PASSWORD>@127.0.0.1:5433/payguard_detection_test?sslmode=disable"
+go test -count=1 -v ./...
+go test -count=1 -cover ./...
+go test -race -count=1 ./...
 ```
 
 ---
@@ -296,6 +407,7 @@ go test -count=1 -v ./internal/ingestion -run TestPostgresIntegration
 - [Engineering Decisions Log](docs/engineering-decisions.md)
 - [Day 1 Learning & Interview Notes](docs/day-01-learning-notes.md)
 - [Day 2 Learning & Interview Notes](docs/day-02-learning-notes.md)
+- [Day 3 Learning & Interview Notes](docs/day-03-learning-notes.md)
 
 ---
 
@@ -306,7 +418,9 @@ go test -count=1 -v ./internal/ingestion -run TestPostgresIntegration
 - **Synchronous bounded ingestion:** Uploads are processed in memory up to `5 MiB` / `10,000` rows per request using individual transactional `INSERT` statements; multi-million-row bulk imports are out of MVP scope.
 - **Incomplete batch rollback:** Unexpected DB/application errors roll back the entire ingestion transaction so failed batches are retryable and incomplete batches are not persisted.
 - **Replay statistics only:** Replayed uploads (`replayed: true`) return persisted batch counts without historical row-level error arrays.
-- **Detection deferred:** Exact duplicate detection, fuzzy matching, anomaly rules, and alert generation are not implemented until Days 3–5.
+- **Provisional risk scores & false positives:** Day 3 exact duplicate alerts assign a fixed placeholder `risk_score = 80` (`high`). Without a Day 3 time-window filter, legitimate recurring payments sharing a reused invoice reference can appear as exact duplicate candidates; exact matches are **potential** duplicates requiring human review, not proof of fraud.
+- **Bounded synchronous detection:** Exact duplicate detection scans at most `10,000` transactions and `10,000` candidate pairs per run; larger cumulative tables will require indexed SQL grouping or batched processing in future phases.
+- **Remaining roadmap:** Fuzzy matching (`near_duplicate`), anomaly rules (`rule_anomaly`), configurable risk scoring, manual alert review, and the React dashboard are not implemented yet (Days 4–7).
 
 ## Disclaimer
 

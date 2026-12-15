@@ -17,41 +17,38 @@ Interfaces in Go are defined **at the consumer only when needed** for decoupling
 
 ## 2. Module Responsibilities
 
-### Implemented in Days 1–2
+### Implemented in Days 1–3
 
 | Package | Responsibility |
 |---|---|
-| `cmd/server/main.go` | Application entry point: loads config, initializes `slog` logger, opens `pgxpool`, wires `ingestion.PostgresRepository` and `ingestion.Service`, configures HTTP router & bounded timeouts (`ReadTimeout`/`WriteTimeout: 30s`), listens for `SIGINT`/`SIGTERM`, and performs graceful shutdown before closing the DB pool. |
+| `cmd/server/main.go` | Application entry point: loads config, initializes `slog` logger, opens `pgxpool`, wires `ingestion` and `detection` repositories and services, configures HTTP router & bounded timeouts (`ReadTimeout`/`WriteTimeout: 30s`), listens for `SIGINT`/`SIGTERM`, and performs graceful shutdown before closing the DB pool. |
 | `internal/config` | Parses environment variables (`APP_ENV`, `APP_HOST`, `APP_PORT`, `DATABASE_URL`, `LOG_LEVEL`), applies safe defaults, validates required fields/ranges, and returns a `Config` struct with `LogValue` redaction. |
 | `internal/database` | Creates and configures `pgxpool.Pool`, exposes bounded `Ping(ctx)` health check, and cleanly closes the pool on shutdown. |
-| `internal/ingestion` | Day 2 ingestion domain and pipeline: `model.go` (domain types, limits, identity comparison), `normalization.go` (SHA-256, exact `ParseAmountMinor` paise parser, `NormalizeInvoiceReference`), `parser.go` (UTF-8/BOM + `encoding/csv` parser), `validation.go` (row field validation & UTC timestamp checks), `service.go` (intra-file policy, deterministic sorting, error capping), and `repository.go` (atomic `pgx.Tx` persistence & conflict handling). |
-| `internal/http/router.go` | Registers `/health`, `/ready`, `POST /api/v1/transactions/import`, and `GET /api/v1/ingestion/batches/{id}` on Go's `http.ServeMux` wrapped in `RequestLogger` and `Recover` middleware. |
+| `internal/ingestion` | Day 2 ingestion domain and pipeline: `model.go`, `normalization.go`, `parser.go`, `validation.go`, `service.go`, and `repository.go` (atomic `pgx.Tx` persistence & conflict handling). |
+| `internal/detection` | Day 3 exact duplicate detection engine: `model.go` (`TransactionSnapshot`, `DuplicateKey`, `DuplicateCandidate`, `DetectionSummary`, `Alert`, limits & errors), `exact.go` (pure HashMap grouping, overflow-safe pair counting, canonical pair emission, alert payload builder), `service.go` (orchestration, pagination validation, `slog` metrics), and `repository.go` (`LIMIT 10001` snapshot scan, `READ COMMITTED` transactional `ON CONFLICT DO NOTHING` alert persistence, and `JOIN`ed `ListAlerts`). |
+| `internal/http/router.go` | Registers `/health`, `/ready`, `POST /api/v1/transactions/import`, `GET /api/v1/ingestion/batches/{id}`, `POST /api/v1/detection/exact`, and `GET /api/v1/alerts` on Go's `http.ServeMux` wrapped in `RequestLogger` and `Recover` middleware. |
 | `internal/http/middleware` | Implements `Recover` and `RequestLogger` using `statusRecorder`. |
 | `internal/http/response` | Provides `JSON(w, status, data)` and `Error(w, status, code, message)` helpers. |
-| `internal/http/handlers` | Implements `Health` (`GET /health`), `Ready` (`GET /ready`), and `IngestionHandler` (`ImportTransactions` with bounded multipart parsing and `GetIngestionBatch`). |
+| `internal/http/handlers` | Implements `Health`, `Ready`, `IngestionHandler`, and `DetectionHandler` (`RunExactDetection` with `25s` timeout and `ListAlerts` with `5s` timeout and query validation). |
 
-### Planned for Days 3–7 (Documented Only — Not Implemented Yet)
+### Planned for Days 4–7 (Documented Only — Not Implemented Yet)
 
 | Planned Module | Phase | Responsibility |
 |---|---|---|
-| **Detection Algorithms** | Days 3–5 | Run exact hash duplicate detection, grouped Levenshtein fuzzy matching, and rule-based anomaly checks against existing `transactions`. |
-| **Risk Scoring** | Day 5 | Combine detector outputs into a `0–100` `risk_score`, derive `severity` (`low`, `medium`, `high`, `critical`), and construct the human-readable `reason` and `detection_details` JSONB payload. |
-| **Alert Management** | Days 3–5 | Insert deduplicated `alerts` rows (defaulting to `status = 'pending'`), query/filter alerts for the API, and link `transaction_id` / `related_transaction_id`. |
+| **Fuzzy & Anomaly Detectors** | Days 4–5 | Grouped Levenshtein fuzzy matching (`near_duplicate`) and rule-based anomaly checks (`rule_anomaly`). |
+| **Risk Scoring** | Day 5 | Combine detector outputs into a `0–100` `risk_score`, derive `severity` (`low`, `medium`, `high`, `critical`), and replace Day 3's provisional `80`/`high` baseline. |
 | **Manual Review** | Day 7 | Validate state transitions (`pending` -> `confirmed` or `dismissed`), update alert status and `updated_at`, and block invalid transitions. |
 | **Audit Logging** | Day 7 | Insert append-only `audit_logs` records inside the same database transaction as ingestion completions or alert reviews. |
 | **Reporting** | Day 7 | Aggregate exposure totals, alert counts by severity/status, and stream downloadable CSV/JSON audit reports. |
 
 ---
 
-## 3. Planned Detection Strategies (Design Specification Only)
+## 3. Detection Strategies
 
-> **Note:** None of these algorithms are implemented on Day 1. They are specified here to ensure the Day 1 database schema and indexes align with Days 3–5 requirements.
-
-### A. Exact Duplicate Matching (Planned: Day 3)
-- **Canonical Key:** Construct a canonical string from:
-  `vendor_id + "|" + normalized_invoice_reference + "|" + currency + "|" + strconv.FormatInt(amount_minor, 10)`
-- **Hashing:** Compute a deterministic hash (e.g., SHA-256 hex digest) of the canonical tuple, or index directly on `(vendor_id, normalized_invoice_reference, currency, amount_minor)`.
-- **Why Hash-Based Matching Helps:** Comparing every incoming transaction against all historical transactions pairwise costs $O(N \times M)$ string comparisons. Using a hash map (in memory for a batch) and an indexed lookup in PostgreSQL reduces exact candidate identification to $O(1)$ average lookup time per transaction, avoiding unnecessary pairwise scans.
+### A. Exact Duplicate Matching (Implemented: Day 3)
+- **Composite Key (`DuplicateKey`):** Comparable Go struct containing `(VendorID, NormalizedInvoiceReference, Currency, AmountMinor)`, grouped in `map[DuplicateKey][]TransactionSnapshot`. Using a struct instead of concatenated strings avoids delimiter ambiguity (e.g., if a vendor ID or invoice contained `"|"`).
+- **Excluded Fields:** Internal `id`, `external_transaction_id`, `ingestion_batch_id`, `vendor_name`, raw `invoice_reference`, and `transaction_timestamp` are excluded so cross-batch duplicates and formatting variants still group together.
+- **Unordered Pair Generation & Safety Caps:** Groups with `< 2` rows are skipped; multi-row groups count `k*(k-1)/2` overflow-safely before allocating, enforce `MaxTransactionsPerRun = 10,000` and `MaxCandidatePairsPerRun = 10,000`, canonicalize pairs (`FirstTransactionID < SecondTransactionID`), and sort deterministically before transactional PostgreSQL persistence.
 
 ### B. Fuzzy Matching via Levenshtein Distance (Planned: Day 4)
 - **Why Candidate Grouping Comes First:** Computing Levenshtein edit distance between two strings of length $L$ takes $O(L^2)$ time. Running fuzzy comparison across all $N$ transactions in the database would be $O(N^2 \cdot L^2)$, which degrades rapidly as transaction volume grows.
