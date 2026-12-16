@@ -37,14 +37,19 @@ func (m mockIngestionService) GetBatch(_ context.Context, _ int64) (ingestion.In
 }
 
 type mockDetectionService struct {
-	summary detection.DetectionSummary
-	runErr  error
-	alerts  detection.AlertListResult
-	listErr error
+	summary      detection.DetectionSummary
+	fuzzySummary detection.FuzzyDetectionSummary
+	runErr       error
+	alerts       detection.AlertListResult
+	listErr      error
 }
 
 func (m mockDetectionService) RunExactDuplicateDetection(_ context.Context) (detection.DetectionSummary, error) {
 	return m.summary, m.runErr
+}
+
+func (m mockDetectionService) RunFuzzyDuplicateDetection(_ context.Context) (detection.FuzzyDetectionSummary, error) {
+	return m.fuzzySummary, m.runErr
 }
 
 func (m mockDetectionService) ListAlerts(_ context.Context, _ detection.AlertListQuery) (detection.AlertListResult, error) {
@@ -98,10 +103,11 @@ func TestNewRouter_HealthAndReadyRoutes(t *testing.T) {
 		}
 	})
 
-	t.Run("detection exact and alerts routes are wired", func(t *testing.T) {
+	t.Run("detection exact, fuzzy, and alerts routes are wired", func(t *testing.T) {
 		router := NewRouter(logger, mockPinger{}, nil, mockDetectionService{
-			summary: detection.DetectionSummary{Status: detection.DetectionStatusCompleted},
-			alerts:  detection.AlertListResult{Alerts: []detection.Alert{}, Limit: 20, Offset: 0},
+			summary:      detection.DetectionSummary{Status: detection.DetectionStatusCompleted},
+			fuzzySummary: detection.FuzzyDetectionSummary{Status: detection.DetectionStatusCompleted},
+			alerts:       detection.AlertListResult{Alerts: []detection.Alert{}, Limit: 20, Offset: 0},
 		})
 
 		reqRun := httptest.NewRequest(http.MethodPost, "/api/v1/detection/exact", nil)
@@ -109,6 +115,13 @@ func TestNewRouter_HealthAndReadyRoutes(t *testing.T) {
 		router.ServeHTTP(recRun, reqRun)
 		if recRun.Code != http.StatusOK {
 			t.Fatalf("POST /api/v1/detection/exact: expected 200, got %d", recRun.Code)
+		}
+
+		reqFuzzy := httptest.NewRequest(http.MethodPost, "/api/v1/detection/fuzzy", nil)
+		recFuzzy := httptest.NewRecorder()
+		router.ServeHTTP(recFuzzy, reqFuzzy)
+		if recFuzzy.Code != http.StatusOK {
+			t.Fatalf("POST /api/v1/detection/fuzzy: expected 200, got %d", recFuzzy.Code)
 		}
 
 		reqList := httptest.NewRequest(http.MethodGet, "/api/v1/alerts", nil)

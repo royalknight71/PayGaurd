@@ -21,6 +21,7 @@ const (
 // DetectionService defines the application service contract required by the detection HTTP handlers.
 type DetectionService interface {
 	RunExactDuplicateDetection(ctx context.Context) (detection.DetectionSummary, error)
+	RunFuzzyDuplicateDetection(ctx context.Context) (detection.FuzzyDetectionSummary, error)
 	ListAlerts(ctx context.Context, query detection.AlertListQuery) (detection.AlertListResult, error)
 }
 
@@ -53,21 +54,44 @@ func (h *DetectionHandler) RunExactDetection(w http.ResponseWriter, r *http.Requ
 
 	summary, err := h.service.RunExactDuplicateDetection(ctx)
 	if err != nil {
-		var limitErr *detection.LimitError
-		if errors.As(err, &limitErr) {
-			response.Error(w, limitErr.HTTPStatus, limitErr.Code, limitErr.Message)
-			return
-		}
-
-		h.logger.ErrorContext(r.Context(), "exact duplicate detection failed unexpectedly",
-			slog.String("error_category", "internal_error"),
-			slog.String("error", err.Error()),
-		)
-		response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "An unexpected error occurred while running exact duplicate detection")
+		h.writeDetectionError(w, r, err, "exact duplicate detection")
 		return
 	}
 
 	response.JSON(w, http.StatusOK, summary)
+}
+
+// RunFuzzyDetection handles POST /api/v1/detection/fuzzy.
+func (h *DetectionHandler) RunFuzzyDetection(w http.ResponseWriter, r *http.Request) {
+	if h.service == nil {
+		response.Error(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Detection service is unavailable")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), defaultDetectionTimeout)
+	defer cancel()
+
+	summary, err := h.service.RunFuzzyDuplicateDetection(ctx)
+	if err != nil {
+		h.writeDetectionError(w, r, err, "fuzzy duplicate detection")
+		return
+	}
+
+	response.JSON(w, http.StatusOK, summary)
+}
+
+func (h *DetectionHandler) writeDetectionError(w http.ResponseWriter, r *http.Request, err error, detectionLabel string) {
+	var limitErr *detection.LimitError
+	if errors.As(err, &limitErr) {
+		response.Error(w, limitErr.HTTPStatus, limitErr.Code, limitErr.Message)
+		return
+	}
+
+	h.logger.ErrorContext(r.Context(), detectionLabel+" failed unexpectedly",
+		slog.String("error_category", "internal_error"),
+		slog.String("error", err.Error()),
+	)
+	response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "An unexpected error occurred while running "+detectionLabel)
 }
 
 // ListAlerts handles GET /api/v1/alerts.

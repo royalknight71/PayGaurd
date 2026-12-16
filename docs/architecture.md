@@ -17,7 +17,7 @@ Application Services
        |
        +-- Detection Engine (Days 3–5)
        |      +-- Exact Duplicate Detection (Day 3 - Implemented)
-       |      +-- Fuzzy Matching (Day 4 - Planned)
+       |      +-- Fuzzy Matching (Day 4 - Implemented)
        |      +-- Rule-Based Anomaly Detection (Day 5 - Planned)
        |
        +-- Risk Scoring Module (Day 5 - Planned)
@@ -42,7 +42,7 @@ flowchart TB
 
         subgraph Detection["Detection & Scoring Engine [Days 3-5]"]
             Exact["Exact Duplicate Detector<br/>(HashMap Composite Key) [Implemented: Day 3]"]
-            Fuzzy["Fuzzy Matcher<br/>(Levenshtein Distance) [Planned: Day 4]"]
+            Fuzzy["Fuzzy Matcher<br/>(Rolling-Row Levenshtein DP) [Implemented: Day 4]"]
             Rules["Rule-Based Anomaly Detector<br/>(Frequency & Amount Rules) [Planned: Day 5]"]
             Scorer["Explainable Risk Scorer [Planned: Day 5]"]
         end
@@ -58,9 +58,10 @@ flowchart TB
     Router --> Health
     Router --> Ingest
     Router --> Exact
+    Router --> Fuzzy
     Router --> Review
     Exact --> DBLayer
-    Fuzzy -.-> Scorer
+    Fuzzy --> DBLayer
     Rules -.-> Scorer
     Health --> DBLayer
     Ingest --> DBLayer
@@ -71,9 +72,9 @@ flowchart TB
 
 ---
 
-## 2. Implemented vs. Planned Components (Day 3 Status)
+## 2. Implemented vs. Planned Components (Day 4 Status)
 
-| Component | Status (Day 3) | Notes |
+| Component | Status (Day 4) | Notes |
 |---|---|---|
 | **PostgreSQL Schema & SQL Migrations** | **Implemented (Day 1)** | `ingestion_batches`, `transactions`, `alerts`, `audit_logs` tables, constraints, and indexes created via SQL migrations. |
 | **Docker Compose (PostgreSQL)** | **Implemented (Day 1)** | Local PostgreSQL 16 container with health check and named persistent volume. |
@@ -81,8 +82,8 @@ flowchart TB
 | **Database Pool (`pgxpool`)** | **Implemented (Day 1)** | Managed connection pool with bounded startup and readiness ping timeouts (`internal/database`). |
 | **HTTP Server, Middleware & Probes** | **Implemented (Day 1)** | `net/http` server, panic recovery & request logging middleware, JSON response helpers, `/health`, `/ready`, and graceful shutdown. |
 | **Transaction Ingestion Module** | **Implemented (Day 2)** | Multipart CSV upload (`POST /api/v1/transactions/import`), `5 MiB` / `10,000`-row limits, SHA-256 idempotency, paise parsing, invoice normalization, conflict checks, and `GET /api/v1/ingestion/batches/{id}`. |
-| **Exact Duplicate Detection & Alert Listing** | **Implemented (Day 3)** | `internal/detection`, `POST /api/v1/detection/exact`, `GET /api/v1/alerts`, Go HashMap grouping on `DuplicateKey`, canonical unordered pairs, `10,000`-row/`10,000`-pair limits, provisional risk score (`80`/`high`), and PostgreSQL `ON CONFLICT` idempotency. |
-| **Fuzzy Matching (Levenshtein)** | Planned (Day 4) | Grouped Levenshtein invoice similarity detection. |
+| **Exact Duplicate Detection & Alert Listing** | **Implemented (Day 3)** | `internal/detection/exact.go`, `POST /api/v1/detection/exact`, `GET /api/v1/alerts`, Go HashMap grouping on `DuplicateKey`, canonical unordered pairs, `10,000`-row/`10,000`-pair limits, provisional risk score (`80`/`high`), and PostgreSQL `ON CONFLICT` idempotency. |
+| **Fuzzy Matching (Levenshtein)** | **Implemented (Day 4)** | `internal/detection/levenshtein.go`, `internal/detection/fuzzy.go`, `POST /api/v1/detection/fuzzy`, rolling-row Unicode Levenshtein DP (`O(min(m, n))` DP working space), `FuzzyGroupKey` grouping, inclusive `30`-day window, exact-match exclusion, `50,000`-comparison / `20,000,000`-DP-cell / `10,000`-pair limits, provisional `60`/`medium` `near_duplicate` alerts via shared `PersistDuplicateAlerts`. |
 | **Rule-Based Anomalies & Risk Scoring** | Planned (Day 5) | Deterministic anomaly rules (`rule_anomaly`) and weighted `0–100` scoring policy. |
 | **React Frontend & Dashboard** | Planned (Day 6) | Dashboard charts (Recharts), transaction/alert tables, CSV upload UI. |
 | **Review Workflow, Audit Logs & Export** | Planned (Day 7) | Alert status transitions, audit trail writes, downloadable CSV/JSON reports. |
@@ -117,9 +118,16 @@ flowchart TB
 4. `detection.Service` builds explainable `pending` `exact_duplicate` alerts (`risk_score: 80`, `severity: "high"`, structured `detection_details` JSONB) and persists them atomically inside a `READ COMMITTED` PostgreSQL transaction via `INSERT ... ON CONFLICT ... DO NOTHING` targeting `uq_alerts_pair_type`, returning `{status, transactions_scanned, duplicate_groups, candidate_pairs, alerts_created, alerts_already_existing}`.
 5. Analysts or clients retrieve bounded, stably sorted (`id DESC`) alerts via `GET /api/v1/alerts?limit=20&offset=0` (with optional `alert_type` filter).
 
-### Planned Detection Flow (Days 4–5 — Not Yet Implemented)
-1. Fuzzy matching (Day 4) and anomaly rules (Day 5) will extend the detection pipeline with `near_duplicate` and `rule_anomaly` findings.
-2. Day 5's Risk Scoring Module will replace Day 3's provisional `80`/`high` baseline with weighted, policy-driven scoring.
+### Fuzzy Near-Duplicate Detection Flow (Implemented: Day 4)
+1. A client triggers `POST /api/v1/detection/fuzzy` (bounded `25s` context timeout).
+2. `detection.PostgresRepository.LoadTransactionsForDetection` loads up to `10,001` committed rows ordered by `id ASC` (`422 DETECTION_TRANSACTION_LIMIT_EXCEEDED` if `> 10,000`).
+3. `detection.DetectFuzzyDuplicates` groups rows into `map[FuzzyGroupKey][]TransactionSnapshot` keyed on `(VendorID, Currency, AmountMinor)`, skips singleton groups, sorts each group deterministically by `(TransactionTimestamp, ID)`, and examines subsequent entries within the inclusive `30 * 24h` elapsed window.
+4. For each in-window pair (bounded by `MaxFuzzyComparisonsPerRun = 50,000`), exact normalized invoice matches are excluded (`exact_matches_skipped++`), cheap length bounds (`>= 5` code points, `|lenA - lenB| <= 2`, and theoretical best similarity `>= 80%`) filter impossible pairs before DP, and `LevenshteinDistance` computes edit distance within the `20,000,000` DP cell budget.
+5. Qualifying pairs (`1 <= distance <= 2` and `100 * (maxLen - dist) >= 80 * maxLen`, bounded by `10,000` candidate pairs) produce canonical `pending` `near_duplicate` alerts (`risk_score: 60`, `severity: "medium"`) persisted atomically via `PersistDuplicateAlerts` (`ON CONFLICT ... DO NOTHING` on `uq_alerts_pair_type`). Note: `near_duplicate` findings indicate potential duplicate/typo payments requiring manual review, not confirmed fraud.
+
+### Planned Detection Flow (Day 5 — Not Yet Implemented)
+1. Rule-based anomaly detection (Day 5) will extend the detection pipeline with `rule_anomaly` findings.
+2. Day 5's Risk Scoring Module will replace Day 3/Day 4's provisional baselines (`80`/`high` and `60`/`medium`) with weighted, policy-driven scoring.
 
 ### Future Manual Review Flow (Day 7)
 1. The React frontend fetches `pending` alerts sorted by risk score/severity.

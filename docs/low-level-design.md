@@ -17,7 +17,7 @@ Interfaces in Go are defined **at the consumer only when needed** for decoupling
 
 ## 2. Module Responsibilities
 
-### Implemented in Days 1–3
+### Implemented in Days 1–4
 
 | Package | Responsibility |
 |---|---|
@@ -25,18 +25,18 @@ Interfaces in Go are defined **at the consumer only when needed** for decoupling
 | `internal/config` | Parses environment variables (`APP_ENV`, `APP_HOST`, `APP_PORT`, `DATABASE_URL`, `LOG_LEVEL`), applies safe defaults, validates required fields/ranges, and returns a `Config` struct with `LogValue` redaction. |
 | `internal/database` | Creates and configures `pgxpool.Pool`, exposes bounded `Ping(ctx)` health check, and cleanly closes the pool on shutdown. |
 | `internal/ingestion` | Day 2 ingestion domain and pipeline: `model.go`, `normalization.go`, `parser.go`, `validation.go`, `service.go`, and `repository.go` (atomic `pgx.Tx` persistence & conflict handling). |
-| `internal/detection` | Day 3 exact duplicate detection engine: `model.go` (`TransactionSnapshot`, `DuplicateKey`, `DuplicateCandidate`, `DetectionSummary`, `Alert`, limits & errors), `exact.go` (pure HashMap grouping, overflow-safe pair counting, canonical pair emission, alert payload builder), `service.go` (orchestration, pagination validation, `slog` metrics), and `repository.go` (`LIMIT 10001` snapshot scan, `READ COMMITTED` transactional `ON CONFLICT DO NOTHING` alert persistence, and `JOIN`ed `ListAlerts`). |
-| `internal/http/router.go` | Registers `/health`, `/ready`, `POST /api/v1/transactions/import`, `GET /api/v1/ingestion/batches/{id}`, `POST /api/v1/detection/exact`, and `GET /api/v1/alerts` on Go's `http.ServeMux` wrapped in `RequestLogger` and `Recover` middleware. |
+| `internal/detection` | Days 3–4 duplicate detection engine: `model.go` (`TransactionSnapshot`, `DuplicateKey`, `FuzzyGroupKey`, `DuplicateCandidate`, `FuzzyDuplicateCandidate`, summaries, `Alert`, limits & errors), `exact.go` (HashMap exact duplicate grouping), `levenshtein.go` (rolling-row Unicode Levenshtein DP and exact integer similarity threshold), `fuzzy.go` (financial grouping, 30-day time-window filtering, exact exclusion, length pre-filters, workload budgets, and `near_duplicate` evidence), `service.go` (exact + fuzzy orchestration, pagination validation, `slog` metrics), and `repository.go` (`LIMIT 10001` snapshot scan, shared `PersistDuplicateAlerts` with `ON CONFLICT DO NOTHING` targeting `uq_alerts_pair_type`, and `JOIN`ed `ListAlerts`). |
+| `internal/http/router.go` | Registers `/health`, `/ready`, `POST /api/v1/transactions/import`, `GET /api/v1/ingestion/batches/{id}`, `POST /api/v1/detection/exact`, `POST /api/v1/detection/fuzzy`, and `GET /api/v1/alerts` on Go's `http.ServeMux` wrapped in `RequestLogger` and `Recover` middleware. |
 | `internal/http/middleware` | Implements `Recover` and `RequestLogger` using `statusRecorder`. |
 | `internal/http/response` | Provides `JSON(w, status, data)` and `Error(w, status, code, message)` helpers. |
-| `internal/http/handlers` | Implements `Health`, `Ready`, `IngestionHandler`, and `DetectionHandler` (`RunExactDetection` with `25s` timeout and `ListAlerts` with `5s` timeout and query validation). |
+| `internal/http/handlers` | Implements `Health`, `Ready`, `IngestionHandler`, and `DetectionHandler` (`RunExactDetection` and `RunFuzzyDetection` with `25s` timeout, and `ListAlerts` with `5s` timeout and query validation). |
 
-### Planned for Days 4–7 (Documented Only — Not Implemented Yet)
+### Planned for Days 5–7 (Documented Only — Not Implemented Yet)
 
 | Planned Module | Phase | Responsibility |
 |---|---|---|
-| **Fuzzy & Anomaly Detectors** | Days 4–5 | Grouped Levenshtein fuzzy matching (`near_duplicate`) and rule-based anomaly checks (`rule_anomaly`). |
-| **Risk Scoring** | Day 5 | Combine detector outputs into a `0–100` `risk_score`, derive `severity` (`low`, `medium`, `high`, `critical`), and replace Day 3's provisional `80`/`high` baseline. |
+| **Anomaly Detector** | Day 5 | Rule-based anomaly checks (`rule_anomaly`). |
+| **Risk Scoring** | Day 5 | Combine detector outputs into a `0–100` `risk_score`, derive `severity` (`low`, `medium`, `high`, `critical`), and replace Day 3/Day 4 provisional baselines (`80`/`high` and `60`/`medium`). |
 | **Manual Review** | Day 7 | Validate state transitions (`pending` -> `confirmed` or `dismissed`), update alert status and `updated_at`, and block invalid transitions. |
 | **Audit Logging** | Day 7 | Insert append-only `audit_logs` records inside the same database transaction as ingestion completions or alert reviews. |
 | **Reporting** | Day 7 | Aggregate exposure totals, alert counts by severity/status, and stream downloadable CSV/JSON audit reports. |
@@ -50,14 +50,19 @@ Interfaces in Go are defined **at the consumer only when needed** for decoupling
 - **Excluded Fields:** Internal `id`, `external_transaction_id`, `ingestion_batch_id`, `vendor_name`, raw `invoice_reference`, and `transaction_timestamp` are excluded so cross-batch duplicates and formatting variants still group together.
 - **Unordered Pair Generation & Safety Caps:** Groups with `< 2` rows are skipped; multi-row groups count `k*(k-1)/2` overflow-safely before allocating, enforce `MaxTransactionsPerRun = 10,000` and `MaxCandidatePairsPerRun = 10,000`, canonicalize pairs (`FirstTransactionID < SecondTransactionID`), and sort deterministically before transactional PostgreSQL persistence.
 
-### B. Fuzzy Matching via Levenshtein Distance (Planned: Day 4)
-- **Why Candidate Grouping Comes First:** Computing Levenshtein edit distance between two strings of length $L$ takes $O(L^2)$ time. Running fuzzy comparison across all $N$ transactions in the database would be $O(N^2 \cdot L^2)$, which degrades rapidly as transaction volume grows.
-- **Pre-Filtering / Blocking Strategy:** Before running Levenshtein distance, query only candidate transactions that share:
-  1. Same `vendor_id`
-  2. Same `currency` (`INR`)
-  3. Same `amount_minor` (or optionally a very tight amount tolerance if configured)
-  4. Within a configurable `transaction_timestamp` window (e.g., $\pm 30$ days)
-- **Comparison:** For each candidate pair in that small bucket (excluding exact matches already caught by Exact Matching), compute normalized Levenshtein distance between their `normalized_invoice_reference` values. If distance $\le$ threshold (e.g., `1` or `2`, or similarity ratio $\ge 0.80$), emit a `near_duplicate` alert.
+### B. Fuzzy Matching via Levenshtein Distance (Implemented: Day 4)
+- **Why Candidate Grouping Comes First:** Computing Levenshtein edit distance between strings of rune lengths $m$ and $n$ takes $O(m \cdot n)$ time. Running fuzzy comparison across all $N$ transactions in the database would require $O(N^2)$ pairs and potentially quadratic DP work even when transactions belong to different vendors or amounts.
+- **Grouping & Blocking Strategy (`FuzzyGroupKey`):** Group transactions into `map[FuzzyGroupKey][]TransactionSnapshot` keyed on `(VendorID, Currency, AmountMinor)`—intentionally excluding `NormalizedInvoiceReference` so typo variants bucket together—then sort each multi-item group by `(TransactionTimestamp, ID)` and examine only subsequent pairs within an inclusive `30 * 24h` elapsed window (terminating the inner loop early once `b.TransactionTimestamp > a.TransactionTimestamp + 30 days`).
+- **Pre-Filters, DP & Threshold Policy:** Exclude identical normalized invoice references (`exact_matches_skipped`), enforce minimum length `5` Unicode code points and `|lenA - lenB| <= 2` (plus theoretical best-case similarity check) before running space-optimized rolling-row Levenshtein DP (`O(min(m, n))` DP working rows plus `O(m + n)` rune slices). Pairs with `edit_distance` in `{1, 2}` and `100 * (maxLen - dist) >= 80 * maxLen` emit canonical `pending` `near_duplicate` alerts (`risk_score = 60`, `severity = "medium"`), bounded by `10,000` scanned rows, `50,000` examined pairs, `20,000,000` DP cells, and `10,000` generated candidates.
+
+#### Fuzzy Pipeline Complexity Analysis
+Let $N$ = scanned transactions, $C$ = examined in-window candidate pairs, $D$ = actual Levenshtein calculations, $P$ = qualifying near-duplicate pairs, and $(m_i, n_i)$ = rune lengths for comparison $i$:
+- **HashMap Grouping:** $O(N)$ average time and $O(N)$ space (assuming bounded key lengths).
+- **Within-Group Timestamp Sorting:** At most $O(N \log N)$ total across groups.
+- **Candidate Filtering:** $O(C)$ examined in-window pairs plus bounded traversal and rune-length inspection costs.
+- **Levenshtein DP Calculations:** $O(m_i \cdot n_i)$ time and $O(\min(m_i, n_i))$ DP working space (plus $O(m_i + n_i)$ rune conversion storage) per comparison; total DP work across $D$ comparisons is $\sum_{i=1}^{D} m_i \cdot n_i$ (capped at `20,000,000` cells).
+- **Candidate Storage & Final Sort:** $O(P)$ space and $O(P \log P)$ time for canonical sorting before persistence.
+- **Database I/O (Separate from In-Memory Complexity):** One bounded `LIMIT 10001` read query plus $P$ parameterized `INSERT ... ON CONFLICT ... DO NOTHING` statements inside one `READ COMMITTED` transaction (`uq_alerts_pair_type` B-tree lookups). Without grouping, windowing, pre-filters, and workload limits, unrestricted all-pairs fuzzy matching degrades to quadratic pair growth with expensive DP per pair.
 
 ### C. Rule-Based Anomaly Detection (Planned: Day 5)
 Simple, deterministic, and explainable rules:

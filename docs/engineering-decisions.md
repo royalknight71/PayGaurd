@@ -1,4 +1,4 @@
-# PayGuard — Engineering Decisions Log (Days 1–3)
+# PayGuard — Engineering Decisions Log (Days 1–4)
 
 This document records the key architectural and technical decisions made across PayGuard. Each entry captures the decision, rationale, alternatives considered, and trade-offs.
 
@@ -263,3 +263,103 @@ This document records the key architectural and technical decisions made across 
 - **Reason:** Go's `go test ./...` executes packages concurrently by default; sharing one `payguard_test` database caused parallel `TRUNCATE` calls between `internal/ingestion` and `internal/detection` to wipe each other's fixtures mid-test unless suppressed with `-p 1`. Separate per-package databases eliminate cross-package interference natively while strictly protecting the persistent `payguard` development database.
 - **Alternative Considered:** Relying on `go test -p 1`, adding cross-process PostgreSQL advisory locks, or spinning up per-test containers via `testcontainers-go`.
 - **Trade-Off:** Developers create and migrate two lightweight test databases once in the existing PostgreSQL container, in exchange for zero extra Go dependencies, fast parallel package tests, and strict protection against accidental cleanup of `payguard` or cross-package interference.
+
+---
+
+## Day 4 Decisions (Fuzzy Duplicate Payment Detection Engine)
+
+### ED-43: Adding Fuzzy Matching Alongside Exact Matching
+- **Decision:** Introduce Levenshtein-based near-duplicate detection (`near_duplicate`) in addition to Day 3 exact duplicate detection (`exact_duplicate`).
+- **Reason:** Exact matching misses duplicate payments caused by minor clerical invoice typos during manual AP entry (such as `INV-1001` vs. `INV-1007` or an extra digit `INV-2001` vs. `INV-20001`).
+- **Alternative Considered:** Relying solely on Day 2 invoice normalization (`-`, `_`, `/`, whitespace stripping) and Day 3 exact matching.
+- **Trade-Off:** Fuzzy matching catches character-level typos at the cost of higher per-comparison CPU work and a greater chance of false positives if thresholds are too loose.
+
+### ED-44: Selecting Standard Levenshtein Distance Over Alternatives
+- **Decision:** Implement standard Levenshtein distance (insertion, deletion, substitution, each cost 1) in pure Go without external libraries or Damerau-Levenshtein / Jaro-Winkler.
+- **Reason:** Levenshtein distance is deterministic, symmetric, mathematically intuitive to explain in interviews, requires zero external dependencies, and directly models single-character typing mistakes (`1..2` edits).
+- **Alternative Considered:** Damerau-Levenshtein (adds adjacent transposition), Jaro-Winkler, or third-party fuzzy string packages.
+- **Trade-Off:** Adjacent transpositions (e.g., `AB` vs. `BA`) count as distance `2` instead of `1`, which is slightly stricter but keeps the DP recurrence simple and standard.
+
+### ED-45: Dynamic Programming Over Naive Recursion
+- **Decision:** Compute Levenshtein distance iteratively using Dynamic Programming instead of top-down recursion without memoization.
+- **Reason:** Naive recursion recomputes overlapping prefix subproblems exponentially ($O(3^{\max(m,n)})$), whereas DP evaluates each $(i, j)$ prefix pair once in $O(m \cdot n)$ time.
+- **Alternative Considered:** Recursive memoization with a map or 2D slice.
+- **Trade-Off:** Iterative DP is slightly less declarative than recursion, but far faster, stack-safe, and free of recursion/hash-map overhead.
+
+### ED-46: Rolling-Row Space Optimization (`O(min(m, n))` DP Buffers)
+- **Decision:** Use two 1D rolling DP rows sized to `min(m, n) + 1` instead of allocating a full $(m+1) \times (n+1)$ 2D matrix.
+- **Reason:** Each DP row `i` only depends on row `i-1` and the current row `i`. Swapping the shorter string into the column dimension reduces DP working memory from $O(m \cdot n)$ to $O(\min(m, n))$ with zero matrix row-pointer allocations.
+- **Alternative Considered:** Full 2D DP matrix (only needed if reconstructing edit scripts) or single-row in-place DP with a diagonal scalar.
+- **Trade-Off:** Two rolling rows do not retain backpointers to reconstruct the exact sequence of edits (which PayGuard does not need), while remaining much clearer to trace and explain than single-row in-place mutation.
+
+### ED-47: Unicode Code Points (`[]rune`) Instead of UTF-8 Bytes
+- **Decision:** Convert invoice strings to `[]rune` before running Levenshtein DP and minimum-length checks.
+- **Reason:** In Go, indexing a `string` iterates raw UTF-8 bytes rather than characters, so a single multi-byte character change (e.g., `₹` or `é`) could look like 2–3 edits. Using `[]rune` measures edits consistently per Unicode code point.
+- **Alternative Considered:** Byte-level DP (`string` indexing) or full grapheme-cluster segmentation via external libraries.
+- **Trade-Off:** Converting strings to `[]rune` allocates $O(m + n)$ temporary slice storage per comparison, in exchange for UTF-8 correctness without third-party dependencies.
+
+### ED-48: Grouping by Financial Attributes Before String Comparison
+- **Decision:** Group transactions in `map[FuzzyGroupKey][]TransactionSnapshot` by `(VendorID, Currency, AmountMinor)` before running any string similarity logic.
+- **Reason:** Comparing every transaction against every other transaction requires $O(N^2)$ expensive DP calls. Financial grouping ensures only transactions from the same vendor, currency, and amount are ever paired.
+- **Alternative Considered:** All-pairs Levenshtein or PostgreSQL trigram (`pg_trgm`) extensions.
+- **Trade-Off:** Keeps all detection math in pure, unit-testable Go code without PostgreSQL extension dependencies, while restricting matches to identical financial buckets.
+
+### ED-49: Excluding Invoice Reference from `FuzzyGroupKey`
+- **Decision:** Omit `NormalizedInvoiceReference` from `FuzzyGroupKey` (unlike Day 3's `DuplicateKey`).
+- **Reason:** Including the invoice reference in the hash key would place `INV1001` and `INV1007` in completely separate buckets, preventing fuzzy matching from ever comparing them.
+- **Alternative Considered:** Prefix-bucketing on the first 3 characters of the invoice reference.
+- **Trade-Off:** Prefix-bucketing would miss typos in the first 3 characters (e.g., `INV1001` vs. `JNV1001`); omitting invoice from `FuzzyGroupKey` catches prefix typos as well, bounded by windowing and comparison caps.
+
+### ED-50: Requiring Exact Payment Amount Match
+- **Decision:** Require identical integer `AmountMinor` (paise) inside `FuzzyGroupKey` rather than matching fuzzy amounts.
+- **Reason:** Two invoices with slightly different numbers (`INV-1001` vs. `INV-1002`) for completely different amounts (₹9,500 vs. ₹9,600) are usually legitimate sequential invoices, not duplicate payments.
+- **Alternative Considered:** Allowing a percentage amount tolerance (e.g., $\pm 1\%$).
+- **Trade-Off:** Misses rare cases where a duplicate payment had both an invoice typo and a small fee/rounding difference (conservative false negative), in exchange for dramatically fewer false positives.
+
+### ED-51: Fixed 30-Day Elapsed Time Window (`30 * 24h`)
+- **Decision:** Restrict fuzzy matches to transactions whose normalized timestamps differ by at most `30 * 24 * time.Hour` (inclusive), sorted by `(TransactionTimestamp, ID)` for early loop termination.
+- **Reason:** Invoice typos from duplicate disbursements typically occur within a billing/settlement cycle; restricting to 30 days both limits false positives across unrelated fiscal periods and lets the sorted inner loop `break` early.
+- **Alternative Considered:** Unbounded time window (like Day 3 exact matching) or calendar-month arithmetic.
+- **Trade-Off:** A fixed `30 * 24h` elapsed duration avoids calendar-month irregularities (`28`/`30`/`31` days and DST ambiguity) while missing fuzzy duplicates separated by more than 30 days.
+
+### ED-52: Excluding Exact Normalized Matches Before Fuzzy Comparison
+- **Decision:** Check `a.NormalizedInvoiceReference == b.NormalizedInvoiceReference` and skip the pair (`exact_matches_skipped++`) without querying the `alerts` table.
+- **Reason:** Identical normalized invoice references belong exclusively to Day 3 (`exact_duplicate`) and carry a higher provisional baseline (`80`/`high`). Skipping them via transaction fields keeps fuzzy detection independent of whether exact detection has already run.
+- **Alternative Considered:** Querying `alerts` to see if an `exact_duplicate` alert exists, or emitting both exact and near-duplicate alerts.
+- **Trade-Off:** Zero extra DB reads and zero cross-detector alert clutter; exact matches never leak into `near_duplicate` even if Day 3 hasn't been triggered yet.
+
+### ED-53: Combining Maximum Edit Distance (`<= 2`) and Minimum Similarity (`>= 80%`)
+- **Decision:** Require both `edit_distance` in `{1, 2}` and exact integer `100 * (maxLen - dist) >= 80 * maxLen`, rather than using either threshold alone.
+- **Reason:** Distance `<= 2` alone would match 3-character strings with 2 edits (only 33% similar), while `>= 80%` alone would allow 10 edits on a 50-character invoice code. Combining both prevents loose matches on both short and long strings.
+- **Alternative Considered:** Using only edit distance `<= 2` or only similarity `>= 80%`.
+- **Trade-Off:** These thresholds are initial conservative MVP heuristics—not empirically validated FinTech standards—and may reject genuine duplicates with 3+ character typos even on long references.
+
+### ED-54: Excluding Short Normalized Invoice References (`< 5` Code Points)
+- **Decision:** Require both normalized invoice references to have at least `5` Unicode code points (`MinFuzzyInvoiceLength = 5`).
+- **Reason:** For 1–4 character codes (e.g., `INV1` vs. `INV2`), a single edit gives at most 75% similarity anyway (`< 80%`), and short generic numeric/sequential codes collide frequently across routine invoices.
+- **Alternative Considered:** Allowing 3–4 character invoice codes with distance `1`.
+- **Trade-Off:** Safely excludes short sequential codes before allocating DP rows, while missing genuine typos on very short 3–4 character invoice numbers.
+
+### ED-55: Bounding Transactions, Comparisons, DP Cells, and Candidate Pairs
+- **Decision:** Enforce four named MVP limits (`MaxTransactionsPerRun = 10,000`, `MaxFuzzyComparisonsPerRun = 50,000`, `MaxFuzzyDPCellsPerRun = 20,000,000`, `MaxCandidatePairsPerRun = 10,000`), returning HTTP `422` with zero partial persistence if any is exceeded.
+- **Reason:** Even with grouping and a 30-day window, a single vendor sending hundreds of same-amount transactions within 30 days generates quadratic comparisons and high DP CPU cost without necessarily producing any alerts.
+- **Alternative Considered:** Silently truncating comparisons or relying only on HTTP request timeouts.
+- **Trade-Off:** Large single-vendor same-amount bursts are rejected explicitly (`422`) rather than silently skipped or causing request stalls, until future async/indexed batching is introduced.
+
+### ED-56: Reusing `alerts` Table and Shared `PersistDuplicateAlerts`
+- **Decision:** Generalize Day 3's persistence method into `PersistDuplicateAlerts`, validating `alert_type IN ('exact_duplicate', 'near_duplicate')` and targeting `uq_alerts_pair_type` on the existing `alerts` table without adding migration `000003`.
+- **Reason:** Migration `000002` already created `uq_alerts_pair_type` covering both `exact_duplicate` and `near_duplicate` with `LEAST`/`GREATEST` canonical pair protection. Reusing it eliminates duplicated SQL and preserves reviewed (`confirmed`/`dismissed`) alert state.
+- **Alternative Considered:** Creating a separate `fuzzy_alerts` table or duplicating repository SQL methods.
+- **Trade-Off:** Explicit validation in `PersistDuplicateAlerts` is required so `rule_anomaly` alerts (Day 5) cannot accidentally use an incompatible `ON CONFLICT` target.
+
+### ED-57: Provisional Medium Severity (`60` / `medium`) for Near-Duplicates
+- **Decision:** Assign fixed baseline constants `ProvisionalNearDuplicateRiskScore = 60` and `ProvisionalNearDuplicateSeverity = "medium"` (lower than Day 3's `80` / `"high"`).
+- **Reason:** Near-duplicate invoice matches carry higher uncertainty than exact invoice matches because sequential vendor invoices (e.g., `INV-10010` vs. `INV-10011`) naturally differ by 1 digit.
+- **Alternative Considered:** Assigning `80`/`high` identically to exact matches or building Day 5 weighted scoring prematurely.
+- **Trade-Off:** All Day 4 `near_duplicate` alerts share one baseline score until Day 5 introduces multi-signal risk scoring.
+
+### ED-58: Mandatory Manual Review for Near-Duplicate Findings
+- **Decision:** Persist all new `near_duplicate` alerts with `status = 'pending'` and document them strictly as potential near-duplicate candidates requiring human review—not confirmed fraud.
+- **Reason:** Legitimate sequential billing (`INV-10001`, `INV-10002`) for recurring fixed-fee services frequently looks identical to a single-digit typo.
+- **Alternative Considered:** Auto-confirming high-similarity fuzzy alerts or blocking vendor payouts automatically.
+- **Trade-Off:** Requires AP analyst review capacity, but avoids false fraud accusations and preserves full auditability.
