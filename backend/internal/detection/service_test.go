@@ -20,7 +20,7 @@ func (f *fakeDetectionStore) LoadTransactionsForDetection(ctx context.Context, l
 	return f.loadFn(ctx, limit)
 }
 
-func (f *fakeDetectionStore) PersistExactDuplicateAlerts(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error) {
+func (f *fakeDetectionStore) PersistDuplicateAlerts(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error) {
 	if f.persistFn == nil {
 		return PersistAlertsOutcome{}, nil
 	}
@@ -219,6 +219,174 @@ func TestService_ListAlerts(t *testing.T) {
 		}
 		if _, err := svc.ListAlerts(context.Background(), AlertListQuery{Limit: 10, AlertType: "bogus"}); !errors.Is(err, ErrInvalidAlertType) {
 			t.Errorf("expected ErrInvalidAlertType, got %v", err)
+		}
+	})
+}
+
+func TestService_RunFuzzyDuplicateDetection(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	baseTime := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("empty dataset returns zero summary without persisting", func(t *testing.T) {
+		persistCalled := false
+		svc := NewService(&fakeDetectionStore{
+			loadFn: func(_ context.Context, limit int) ([]TransactionSnapshot, error) {
+				if limit != MaxTransactionsPerRun+1 {
+					t.Errorf("expected limit %d, got %d", MaxTransactionsPerRun+1, limit)
+				}
+				return []TransactionSnapshot{}, nil
+			},
+			persistFn: func(_ context.Context, _ []AlertToPersist) (PersistAlertsOutcome, error) {
+				persistCalled = true
+				return PersistAlertsOutcome{}, nil
+			},
+		}, logger)
+
+		summary, err := svc.RunFuzzyDuplicateDetection(context.Background())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if persistCalled {
+			t.Fatal("expected PersistDuplicateAlerts not to be called for empty dataset")
+		}
+		if summary.Status != DetectionStatusCompleted || summary.TransactionsScanned != 0 || summary.NearDuplicatePairs != 0 {
+			t.Fatalf("unexpected summary: %+v", summary)
+		}
+	})
+
+	t.Run("no qualifying pairs returns zero near duplicates without persisting", func(t *testing.T) {
+		persistCalled := false
+		svc := NewService(&fakeDetectionStore{
+			loadFn: func(_ context.Context, _ int) ([]TransactionSnapshot, error) {
+				return []TransactionSnapshot{
+					makeSnapshot(1, 1, "TXN-1", "V1", "INV1001", "INR", 10000, baseTime),
+					makeSnapshot(2, 1, "TXN-2", "V1", "INV1001", "INR", 10000, baseTime.Add(time.Hour)),
+					makeSnapshot(3, 1, "TXN-3", "V1", "INV9999", "INR", 10000, baseTime.Add(2*time.Hour)),
+				}, nil
+			},
+			persistFn: func(_ context.Context, _ []AlertToPersist) (PersistAlertsOutcome, error) {
+				persistCalled = true
+				return PersistAlertsOutcome{}, nil
+			},
+		}, logger)
+
+		summary, err := svc.RunFuzzyDuplicateDetection(context.Background())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if persistCalled {
+			t.Fatal("expected PersistDuplicateAlerts not to be called when no pairs qualify")
+		}
+		if summary.TransactionsScanned != 3 || summary.CandidateGroups != 1 || summary.CandidatePairsExamined != 3 ||
+			summary.ExactMatchesSkipped != 1 || summary.SimilarityComparisons != 2 || summary.NearDuplicatePairs != 0 {
+			t.Fatalf("unexpected summary: %+v", summary)
+		}
+	})
+
+	t.Run("creates new alerts and counts existing skipped alerts", func(t *testing.T) {
+		var capturedAlerts []AlertToPersist
+		svc := NewService(&fakeDetectionStore{
+			loadFn: func(_ context.Context, _ int) ([]TransactionSnapshot, error) {
+				return []TransactionSnapshot{
+					makeSnapshot(1, 1, "TXN-FUZ-001", "VND-FUZ-001", "INV1001", "INR", 500000, baseTime),
+					makeSnapshot(2, 1, "TXN-FUZ-002", "VND-FUZ-001", "INV1007", "INR", 500000, baseTime.Add(24*time.Hour)),
+					makeSnapshot(3, 1, "TXN-FUZ-003", "VND-FUZ-002", "INV2001", "INR", 1250000, baseTime),
+					makeSnapshot(4, 1, "TXN-FUZ-004", "VND-FUZ-002", "INV20001", "INR", 1250000, baseTime.Add(48*time.Hour)),
+				}, nil
+			},
+			persistFn: func(_ context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error) {
+				capturedAlerts = alerts
+				return PersistAlertsOutcome{
+					AlertsCreated:         1,
+					AlertsAlreadyExisting: 1,
+				}, nil
+			},
+		}, logger)
+
+		summary, err := svc.RunFuzzyDuplicateDetection(context.Background())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(capturedAlerts) != 2 {
+			t.Fatalf("expected 2 alerts passed to repository, got %d", len(capturedAlerts))
+		}
+		for _, a := range capturedAlerts {
+			if a.AlertType != AlertTypeNearDuplicate || a.RiskScore != ProvisionalNearDuplicateRiskScore || a.Severity != ProvisionalNearDuplicateSeverity {
+				t.Fatalf("unexpected alert payload: %+v", a)
+			}
+		}
+		if summary.TransactionsScanned != 4 || summary.CandidateGroups != 2 || summary.CandidatePairsExamined != 2 ||
+			summary.SimilarityComparisons != 2 || summary.NearDuplicatePairs != 2 ||
+			summary.AlertsCreated != 1 || summary.AlertsAlreadyExisting != 1 {
+			t.Fatalf("unexpected fuzzy summary: %+v", summary)
+		}
+	})
+
+	t.Run("rejects dataset exceeding transaction limit without persisting", func(t *testing.T) {
+		persistCalled := false
+		over := make([]TransactionSnapshot, MaxTransactionsPerRun+1)
+		for i := range over {
+			over[i] = makeSnapshot(int64(i+1), 1, fmt.Sprintf("TXN-%d", i+1), "V1", fmt.Sprintf("INV%05d", i+1), "INR", 1000, baseTime)
+		}
+
+		svc := NewService(&fakeDetectionStore{
+			loadFn: func(_ context.Context, _ int) ([]TransactionSnapshot, error) {
+				return over, nil
+			},
+			persistFn: func(_ context.Context, _ []AlertToPersist) (PersistAlertsOutcome, error) {
+				persistCalled = true
+				return PersistAlertsOutcome{}, nil
+			},
+		}, logger)
+
+		_, err := svc.RunFuzzyDuplicateDetection(context.Background())
+		var limitErr *LimitError
+		if !errors.As(err, &limitErr) || limitErr.Code != ErrCodeTransactionLimitExceeded {
+			t.Fatalf("expected transaction LimitError, got %v", err)
+		}
+		if persistCalled {
+			t.Fatal("PersistDuplicateAlerts must not be called when limit is exceeded")
+		}
+	})
+
+	t.Run("propagates repository failures and context cancellation", func(t *testing.T) {
+		loadErr := errors.New("db unavailable")
+		svcLoadFail := NewService(&fakeDetectionStore{
+			loadFn: func(_ context.Context, _ int) ([]TransactionSnapshot, error) {
+				return nil, loadErr
+			},
+		}, logger)
+		if _, err := svcLoadFail.RunFuzzyDuplicateDetection(context.Background()); !errors.Is(err, loadErr) {
+			t.Fatalf("expected load error, got %v", err)
+		}
+
+		persistErr := errors.New("serialization failure")
+		svcPersistFail := NewService(&fakeDetectionStore{
+			loadFn: func(_ context.Context, _ int) ([]TransactionSnapshot, error) {
+				return []TransactionSnapshot{
+					makeSnapshot(1, 1, "TXN-1", "V1", "INV1001", "INR", 10000, baseTime),
+					makeSnapshot(2, 1, "TXN-2", "V1", "INV1007", "INR", 10000, baseTime),
+				}, nil
+			},
+			persistFn: func(_ context.Context, _ []AlertToPersist) (PersistAlertsOutcome, error) {
+				return PersistAlertsOutcome{}, persistErr
+			},
+		}, logger)
+		if _, err := svcPersistFail.RunFuzzyDuplicateDetection(context.Background()); !errors.Is(err, persistErr) {
+			t.Fatalf("expected persist error, got %v", err)
+		}
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		svcCanceled := NewService(&fakeDetectionStore{
+			loadFn: func(_ context.Context, _ int) ([]TransactionSnapshot, error) {
+				return []TransactionSnapshot{
+					makeSnapshot(1, 1, "TXN-1", "V1", "INV1001", "INR", 10000, baseTime),
+				}, nil
+			},
+		}, logger)
+		if _, err := svcCanceled.RunFuzzyDuplicateDetection(canceledCtx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
 		}
 	})
 }

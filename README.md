@@ -14,11 +14,11 @@ PayGuard addresses this by ingesting vendor payment records, normalizing monetar
 
 ---
 
-## Current Implementation Status (Day 3)
+## Current Implementation Status (Day 4)
 
-PayGuard is being built incrementally over a 9-day roadmap. **Days 1, 2, and 3 are implemented.** Fuzzy matching, rule-based anomaly detection, configurable risk scoring, manual alert review, and the React dashboard UI are **not implemented yet** (scheduled for Days 4–9).
+PayGuard is being built incrementally over a 9-day roadmap. **Days 1, 2, 3, and 4 are implemented.** Rule-based anomaly detection, configurable risk scoring, manual alert review, and the React dashboard UI are **not implemented yet** (scheduled for Days 5–9).
 
-### Implemented (Days 1–3)
+### Implemented (Days 1–4)
 - **Day 1 Foundation:**
   - Financial domain fundamentals, requirements, HLD, LLD, database design, engineering decision log, and Day 1 interview learning notes under `docs/`
   - Versioned PostgreSQL 16 schema migrations (`000001_initial_schema.*` and `000002_alert_deduplication_and_rules.*`) and `docker-compose.yml`
@@ -26,16 +26,23 @@ PayGuard is being built incrementally over a 9-day roadmap. **Days 1, 2, and 3 a
 - **Day 2 Transaction Ingestion Pipeline (`internal/ingestion`, `internal/http/handlers/ingestion.go`):**
   - Multipart CSV upload (`POST /api/v1/transactions/import`) and batch retrieval (`GET /api/v1/ingestion/batches/{id}`)
   - File size (`5 MiB`) and record count (`10,000` records) limits, UTF-8/BOM parsing (`encoding/csv`), exact `int64` paise parsing, invoice normalization, SHA-256 `file_hash` idempotency, and conflict classification (`DUPLICATE_SOURCE_RECORD`, `TRANSACTION_ID_CONFLICT`)
-- **Day 3 Exact Duplicate Payment Detection Engine (`internal/detection`, `internal/http/handlers/detection.go`):**
+- **Day 3 Exact Duplicate Payment Detection Engine (`internal/detection/exact.go`, `internal/http/handlers/detection.go`):**
   - Composite matching key (`DuplicateKey`: `VendorID`, `NormalizedInvoiceReference`, `Currency`, `AmountMinor`) grouped via Go HashMap (`map[DuplicateKey][]TransactionSnapshot`) across all committed batches
   - Canonical unordered pair generation (`FirstTransactionID < SecondTransactionID`) with self-pair prevention and deterministic sorting
   - Candidate explosion protection (`MaxTransactionsPerRun = 10,000`, `MaxCandidatePairsPerRun = 10,000`, overflow-safe `CountGroupPairs`, HTTP `422` rejection without partial persistence)
   - Explainable `exact_duplicate` alerts (`status = 'pending'`, provisional `risk_score = 80`, `severity = 'high'`, structured `detection_details` JSONB)
   - Transactional PostgreSQL persistence with `INSERT ... ON CONFLICT ... DO NOTHING` targeting `uq_alerts_pair_type`, guaranteeing idempotency across reruns and concurrent requests while preserving reviewed (`confirmed`/`dismissed`) alert states
   - REST endpoints: `POST /api/v1/detection/exact` and bounded `GET /api/v1/alerts` (`limit`, `offset`, `alert_type`)
+- **Day 4 Fuzzy Near-Duplicate Payment Detection Engine (`internal/detection/levenshtein.go`, `internal/detection/fuzzy.go`):**
+  - Pure Unicode (`[]rune`) Levenshtein edit distance (`LevenshteinDistance`) using space-optimized rolling-row Dynamic Programming (`O(min(m, n))` DP working space plus `O(m + n)` rune slice storage)
+  - Normalized similarity (`1 - distance / max(lenA, lenB)`) with exact integer threshold evaluation (`100 * (maxLen - dist) >= 80 * maxLen`)
+  - Financially comparable candidate grouping (`FuzzyGroupKey`: `VendorID`, `Currency`, `AmountMinor`, excluding invoice reference), deterministic sorting by `(TransactionTimestamp, ID)`, and inclusive `30 * 24h` elapsed time-window filtering with early loop termination
+  - Exact normalized invoice match exclusion (without querying `alerts`), minimum 5-code-point invoice length check, and safe `|lenA - lenB|` pre-filtering before DP
+  - Workload budgets (`MaxTransactionsPerRun = 10,000`, `MaxFuzzyComparisonsPerRun = 50,000`, `MaxFuzzyDPCellsPerRun = 20,000,000`, `MaxCandidatePairsPerRun = 10,000`, HTTP `422` rejection with zero partial persistence)
+  - Explainable `near_duplicate` alerts (`status = 'pending'`, provisional `risk_score = 60`, `severity = 'medium'`, structured `detection_details` JSONB) reusing shared `PersistDuplicateAlerts` and `GET /api/v1/alerts?alert_type=near_duplicate`
+  - REST endpoint: `POST /api/v1/detection/fuzzy`
 
-### Planned Features (Days 4–9)
-- **Day 4:** Levenshtein distance-based fuzzy near-duplicate matching (`near_duplicate`)
+### Planned Features (Days 5–9)
 - **Day 5:** Rule-based anomaly detection (`rule_anomaly`) and explainable weighted risk scoring (`0–100`)
 - **Day 6:** React + TypeScript + Tailwind CSS + Recharts analytics dashboard (`frontend/`)
 - **Day 7:** Manual exception review workflow, audit trail logging, and downloadable reports
@@ -61,7 +68,7 @@ PayGuard is being built incrementally over a 9-day roadmap. **Days 1, 2, and 3 a
 React Dashboard (Day 6+)
        |
        v
-Go REST API (net/http) [Days 1–3]
+Go REST API (net/http) [Days 1–4]
        |
        v
 Application Services
@@ -69,13 +76,13 @@ Application Services
        +-- Transaction Ingestion Module [Day 2]
        +-- Detection Engine (Days 3–5)
        |      +-- Exact Duplicate Detection [Day 3]
-       |      +-- Fuzzy Matching (Day 4)
+       |      +-- Fuzzy Matching (Levenshtein) [Day 4]
        |      +-- Rule-Based Anomaly Detection (Day 5)
        +-- Risk Scoring Module (Day 5)
        +-- Review and Audit Module (Day 7)
        |
        v
-PostgreSQL 16 (pgxpool) [Days 1–3]
+PostgreSQL 16 (pgxpool) [Days 1–4]
 ```
 
 See [docs/architecture.md](docs/architecture.md), [docs/low-level-design.md](docs/low-level-design.md), and [docs/database-design.md](docs/database-design.md) for details.
@@ -161,7 +168,30 @@ Two persisted transactions are flagged as an exact duplicate candidate pair when
 
 ---
 
-## REST API Endpoints (Days 1–3)
+## Fuzzy Duplicate Payment Detection Engine (Day 4)
+
+### Matching Policy & Exact Match Exclusion
+Two distinct persisted transactions qualify as a `near_duplicate` candidate only when **all** of the following hold:
+1. Internal `id`s differ and `external_transaction_id`s represent distinct payment records.
+2. `vendor_id`, `currency`, and exact integer `amount_minor` match (`FuzzyGroupKey`).
+3. Both `normalized_invoice_reference` values contain at least `5` Unicode code points and are **not identical** (identical normalized invoices are excluded before DP and belong to Day 3 exact matching).
+4. Absolute timestamp difference is within the inclusive `30`-day elapsed window (`30 * 24 hours`).
+5. Standard Levenshtein edit distance is `1` or `2`, and normalized similarity `1 - distance / max(lenA, lenB)` is at least `80%` (checked via exact integer cross-multiplication `100 * (maxLen - dist) >= 80 * maxLen`).
+
+These thresholds are conservative initial MVP heuristics, not empirically validated financial risk standards. Near-duplicate alerts carry provisional `risk_score = 60`, `severity = "medium"`, and `status = "pending"`—they signal potential invoice typos or repeat submissions requiring manual review, not confirmed fraud.
+
+### Space-Optimized Levenshtein DP & Workload Protections
+- **Algorithm (`internal/detection/levenshtein.go`):** Computes standard Levenshtein distance (insertion, deletion, substitution; cost `1` each; transposition like `AB` -> `BA` has distance `2`) over `[]rune` Unicode code points using two rolling DP rows sized to `min(m, n) + 1` (`O(min(m, n))` DP working space plus `O(m + n)` rune slice conversion).
+- **Candidate Grouping & Time-Window Filtering (`internal/detection/fuzzy.go`):** Groups rows into `map[FuzzyGroupKey][]TransactionSnapshot` (omitting `normalized_invoice_reference` so typo variants bucket together), sorts each group by `(TransactionTimestamp, ID)`, terminates inner window loops early once `b.TransactionTimestamp > a.TransactionTimestamp + 30 days`, and applies safe `|lenA - lenB| <= 2` pre-filters before running DP.
+- **Workload Limits (HTTP `422` with zero partial persistence):**
+  - `MaxTransactionsPerRun = 10,000` (`DETECTION_TRANSACTION_LIMIT_EXCEEDED`)
+  - `MaxFuzzyComparisonsPerRun = 50,000` (`FUZZY_COMPARISON_LIMIT_EXCEEDED`, counting all examined in-window pairs including pre-filtered rejections)
+  - `MaxFuzzyDPCellsPerRun = 20,000,000` (`FUZZY_COMPUTATION_LIMIT_EXCEEDED`, cumulative `lenA * lenB` budget)
+  - `MaxCandidatePairsPerRun = 10,000` (`DETECTION_PAIR_LIMIT_EXCEEDED`)
+
+---
+
+## REST API Endpoints (Days 1–4)
 
 ### 1. Health & Readiness (Day 1)
 - `GET /health` -> `200`: `{"status":"ok","service":"payguard"}`
@@ -250,10 +280,29 @@ Returns `400` for non-positive/non-integer IDs and `404` when the batch does not
 ```
 Returns `422` (`DETECTION_TRANSACTION_LIMIT_EXCEEDED` or `DETECTION_PAIR_LIMIT_EXCEEDED`) if safety limits are exceeded, or `500` on unexpected internal errors.
 
-### 5. List Alerts (Day 3)
+### 5. Trigger Fuzzy Duplicate Detection (Day 4)
+`POST /api/v1/detection/fuzzy` (no request body required)
+
+**First Run Response (`200 OK`, illustrative after importing `fuzzy_duplicate_candidates.csv` on top of Day 3 data):**
+```json
+{
+  "status": "completed",
+  "transactions_scanned": 23,
+  "candidate_groups": 6,
+  "candidate_pairs_examined": 5,
+  "exact_matches_skipped": 2,
+  "similarity_comparisons": 3,
+  "near_duplicate_pairs": 2,
+  "alerts_created": 2,
+  "alerts_already_existing": 0
+}
+```
+Returns `422` (`DETECTION_TRANSACTION_LIMIT_EXCEEDED`, `FUZZY_COMPARISON_LIMIT_EXCEEDED`, `FUZZY_COMPUTATION_LIMIT_EXCEEDED`, or `DETECTION_PAIR_LIMIT_EXCEEDED`) if workload limits are exceeded, or `500` on unexpected internal errors.
+
+### 6. List Alerts (Days 3–4)
 `GET /api/v1/alerts?limit=20&offset=0` (optional `alert_type`: `exact_duplicate`, `near_duplicate`, or `rule_anomaly`)
 
-**Response (`200 OK`):**
+**Exact Duplicate Example (`alert_type=exact_duplicate`):**
 ```json
 {
   "alerts": [
@@ -289,6 +338,45 @@ Returns `422` (`DETECTION_TRANSACTION_LIMIT_EXCEEDED` or `DETECTION_PAIR_LIMIT_E
   "offset": 0
 }
 ```
+
+**Near-Duplicate Example (`alert_type=near_duplicate`):**
+```json
+{
+  "alerts": [
+    {
+      "id": 3,
+      "alert_type": "near_duplicate",
+      "transaction_id": 12,
+      "related_transaction_id": 13,
+      "external_transaction_id": "TXN-FUZ-001",
+      "related_external_transaction_id": "TXN-FUZ-002",
+      "risk_score": 60,
+      "severity": "medium",
+      "status": "pending",
+      "reason": "Potential near-duplicate payment: matching vendor, currency, and amount with similar invoice references within the configured transaction time window.",
+      "detection_details": {
+        "algorithm": "levenshtein_fuzzy_match",
+        "vendor_id": "VND-FUZ-001",
+        "currency": "INR",
+        "amount_minor": 500000,
+        "normalized_invoice_reference_a": "INV1001",
+        "normalized_invoice_reference_b": "INV1007",
+        "edit_distance": 1,
+        "similarity_percent": 85.71,
+        "similarity_threshold_percent": 80,
+        "max_edit_distance": 2,
+        "time_difference_seconds": 86400,
+        "max_time_window_days": 30,
+        "minimum_invoice_length": 5
+      },
+      "created_at": "2026-12-16T13:00:00Z",
+      "updated_at": "2026-12-16T13:00:00Z"
+    }
+  ],
+  "limit": 20,
+  "offset": 0
+}
+```
 Returns `400` (`INVALID_LIMIT`, `INVALID_OFFSET`, `INVALID_ALERT_TYPE`) for invalid query parameters (`limit` must be `1..100`, `offset >= 0`).
 
 ---
@@ -304,6 +392,7 @@ Returns `400` (`INVALID_LIMIT`, `INVALID_OFFSET`, `INVALID_ALERT_TYPE`) for inva
 | [malformed_transactions.csv](data/samples/malformed_transactions.csv) | Unclosed CSV quote and extra column | HTTP `400` (`MALFORMED_CSV`), zero rows persisted |
 | [detection_scenarios.csv](data/samples/detection_scenarios.csv) | Different vendors (`VND-501`/`VND-502`), different amounts (`12000`/`12500`), 3-way matching group (`VND-504` -> 3 pairs), and cross-batch seed (`TXN-SCN-008`) | `8` accepted rows; `1` duplicate group (`3` pairs) internally |
 | [cross_batch_duplicate.csv](data/samples/cross_batch_duplicate.csv) | Single transaction (`TXN-CB-001`) matching `TXN-SCN-008` in a separate batch | `1` accepted row; `1` cross-batch exact duplicate pair when combined with `detection_scenarios.csv` |
+| [fuzzy_duplicate_candidates.csv](data/samples/fuzzy_duplicate_candidates.csv) | 12 synthetic transactions covering substitution (`INV-1001`/`INV-1007`), insertion (`INV-2001`/`INV-20001`), different vendor, different amount, >30-day window, and <80% similarity (`INV-1001`/`INV-1010`) | `12` accepted rows; `2` qualifying `near_duplicate` pairs (`TXN-FUZ-001`/`002` and `TXN-FUZ-003`/`004`) |
 
 ---
 
@@ -353,6 +442,8 @@ curl.exe "http://127.0.0.1:18080/ready"
 curl.exe -X POST "http://127.0.0.1:18080/api/v1/transactions/import" -F "file=@data/samples/valid_transactions.csv"
 curl.exe "http://127.0.0.1:18080/api/v1/ingestion/batches/1"
 curl.exe -X POST "http://127.0.0.1:18080/api/v1/detection/exact"
+curl.exe -X POST "http://127.0.0.1:18080/api/v1/detection/fuzzy"
+curl.exe "http://127.0.0.1:18080/api/v1/alerts?alert_type=near_duplicate"
 curl.exe "http://127.0.0.1:18080/api/v1/alerts?limit=20&offset=0"
 ```
 
@@ -408,6 +499,7 @@ go test -race -count=1 ./...
 - [Day 1 Learning & Interview Notes](docs/day-01-learning-notes.md)
 - [Day 2 Learning & Interview Notes](docs/day-02-learning-notes.md)
 - [Day 3 Learning & Interview Notes](docs/day-03-learning-notes.md)
+- [Day 4 Learning & Interview Notes](docs/day-04-learning-notes.md)
 
 ---
 
@@ -418,9 +510,9 @@ go test -race -count=1 ./...
 - **Synchronous bounded ingestion:** Uploads are processed in memory up to `5 MiB` / `10,000` rows per request using individual transactional `INSERT` statements; multi-million-row bulk imports are out of MVP scope.
 - **Incomplete batch rollback:** Unexpected DB/application errors roll back the entire ingestion transaction so failed batches are retryable and incomplete batches are not persisted.
 - **Replay statistics only:** Replayed uploads (`replayed: true`) return persisted batch counts without historical row-level error arrays.
-- **Provisional risk scores & false positives:** Day 3 exact duplicate alerts assign a fixed placeholder `risk_score = 80` (`high`). Without a Day 3 time-window filter, legitimate recurring payments sharing a reused invoice reference can appear as exact duplicate candidates; exact matches are **potential** duplicates requiring human review, not proof of fraud.
-- **Bounded synchronous detection:** Exact duplicate detection scans at most `10,000` transactions and `10,000` candidate pairs per run; larger cumulative tables will require indexed SQL grouping or batched processing in future phases.
-- **Remaining roadmap:** Fuzzy matching (`near_duplicate`), anomaly rules (`rule_anomaly`), configurable risk scoring, manual alert review, and the React dashboard are not implemented yet (Days 4–7).
+- **Provisional risk scores & potential false positives/negatives:** Day 3 exact duplicate alerts assign `risk_score = 80` (`high`) and Day 4 fuzzy alerts assign `risk_score = 60` (`medium`). Conservative fuzzy heuristics (`vendor_id` + exact `amount_minor` + 30-day window + edit distance `1..2` + `>= 80%` similarity + min length `5`) can miss genuine duplicates with different amounts, vendor aliases, or longer typos (false negatives) while still surfacing legitimate similar-numbered invoices (false positives). All alerts represent **potential** duplicate payments requiring human review, not confirmed fraud.
+- **Bounded synchronous detection:** Exact detection scans at most `10,000` transactions and `10,000` candidate pairs per run; fuzzy detection additionally bounds examined in-window comparisons to `50,000` and cumulative DP cells to `20,000,000` per run. Larger cumulative tables will require indexed SQL pre-filtering or asynchronous batched processing.
+- **Remaining roadmap:** Anomaly rules (`rule_anomaly`), configurable risk scoring, manual alert review, and the React dashboard are not implemented yet (Days 5–7).
 
 ## Disclaimer
 

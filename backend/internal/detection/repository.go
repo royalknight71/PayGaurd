@@ -78,12 +78,22 @@ func (r *PostgresRepository) LoadTransactionsForDetection(ctx context.Context, l
 	return snapshots, nil
 }
 
-// PersistExactDuplicateAlerts inserts candidate alerts atomically inside a single READ COMMITTED transaction.
+// PersistDuplicateAlerts inserts pair-based duplicate alerts (exact_duplicate or near_duplicate)
+// atomically inside a single READ COMMITTED transaction.
 // Unordered pair uniqueness is enforced by PostgreSQL's partial unique index uq_alerts_pair_type via
 // ON CONFLICT DO NOTHING, preserving existing alert statuses (confirmed/dismissed/pending) and avoiding duplicates.
-func (r *PostgresRepository) PersistExactDuplicateAlerts(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error) {
+func (r *PostgresRepository) PersistDuplicateAlerts(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error) {
 	if len(alerts) == 0 {
 		return PersistAlertsOutcome{}, nil
+	}
+
+	for _, alert := range alerts {
+		if alert.AlertType != AlertTypeExactDuplicate && alert.AlertType != AlertTypeNearDuplicate {
+			return PersistAlertsOutcome{}, fmt.Errorf("unsupported duplicate alert type %q for uq_alerts_pair_type persistence", alert.AlertType)
+		}
+		if alert.TransactionID <= 0 || alert.RelatedTransactionID <= 0 || alert.TransactionID == alert.RelatedTransactionID {
+			return PersistAlertsOutcome{}, ErrInvalidTransactionID
+		}
 	}
 
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
@@ -154,7 +164,7 @@ func (r *PostgresRepository) PersistExactDuplicateAlerts(ctx context.Context, al
 			alreadyExisting++
 			continue
 		}
-		return PersistAlertsOutcome{}, fmt.Errorf("insert exact duplicate alert (%d, %d): %w", alert.TransactionID, alert.RelatedTransactionID, err)
+		return PersistAlertsOutcome{}, fmt.Errorf("insert %s alert (%d, %d): %w", alert.AlertType, alert.TransactionID, alert.RelatedTransactionID, err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {

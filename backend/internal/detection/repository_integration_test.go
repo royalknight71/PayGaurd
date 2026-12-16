@@ -405,7 +405,7 @@ func TestPostgresIntegration_RollbackOnPersistenceFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build first alert: %v", err)
 	}
-	if _, err := repo.PersistExactDuplicateAlerts(ctx, []AlertToPersist{validFirst}); err != nil {
+	if _, err := repo.PersistDuplicateAlerts(ctx, []AlertToPersist{validFirst}); err != nil {
 		t.Fatalf("seed committed alert failed: %v", err)
 	}
 
@@ -429,8 +429,8 @@ func TestPostgresIntegration_RollbackOnPersistenceFailure(t *testing.T) {
 		DetectionDetails:     []byte(`{}`),
 	}
 
-	if _, err := repo.PersistExactDuplicateAlerts(ctx, []AlertToPersist{validNew, invalidFK}); err == nil {
-		t.Fatal("expected FK constraint error during PersistExactDuplicateAlerts, got nil")
+	if _, err := repo.PersistDuplicateAlerts(ctx, []AlertToPersist{validNew, invalidFK}); err == nil {
+		t.Fatal("expected FK constraint error during PersistDuplicateAlerts, got nil")
 	}
 
 	// Only the previously committed alert (id1, id2) must exist; (id3, id4) must be rolled back.
@@ -539,5 +539,465 @@ func TestPostgresIntegration_LimitsRejectWithoutPartialAlerts(t *testing.T) {
 	}
 	if alertCount != 0 {
 		t.Fatalf("expected 0 alerts on transaction limit error, got %d", alertCount)
+	}
+}
+
+func TestPostgresIntegration_FuzzyDuplicateDetectionIdempotencyAndListing(t *testing.T) {
+	pool, repo, svc, ingSvc := setupDetectionIntegrationDB(t)
+	ctx := context.Background()
+
+	// Verify PersistDuplicateAlerts rejects unsupported rule_anomaly alert_type before DB insert.
+	if _, err := repo.PersistDuplicateAlerts(ctx, []AlertToPersist{{
+		TransactionID:        1,
+		RelatedTransactionID: 2,
+		AlertType:            AlertTypeRuleAnomaly,
+		RiskScore:            50,
+		Severity:             "medium",
+		Reason:               "unsupported",
+		DetectionDetails:     []byte(`{}`),
+	}}); err == nil {
+		t.Fatal("expected PersistDuplicateAlerts to reject rule_anomaly")
+	}
+
+	// Batch 1: 1 exact duplicate pair + 2 near-duplicate pairs + negative scenarios (different vendor, amount, >30d window, <80% similarity).
+	csvBatch1 := testCSVHeader +
+		"TXN-EX-1,VND-EX-1,Exact Co,INV-8801,25000.00,INR,2026-12-01T09:00:00Z\n" +
+		"TXN-EX-2,VND-EX-1,Exact Co,inv/8801,25000.00,INR,2026-12-01T09:05:00Z\n" +
+		"TXN-FZ-1,VND-FZ-1,Meridian Office,INV-1001,5000.00,INR,2026-12-01T10:00:00Z\n" +
+		"TXN-FZ-2,VND-FZ-1,Meridian Office,INV-1007,5000.00,INR,2026-12-02T10:00:00Z\n" +
+		"TXN-FZ-3,VND-FZ-2,Sahyadri Tech,INV-2001,12500.00,INR,2026-11-15T09:00:00Z\n" +
+		"TXN-FZ-4,VND-FZ-2,Sahyadri Tech,INV-20001,12500.00,INR,2026-12-05T09:00:00Z\n" +
+		"TXN-NEG-V1,VND-FZ-3,Vendor Three,INV-3001,8000.00,INR,2026-12-03T11:00:00Z\n" +
+		"TXN-NEG-V2,VND-FZ-4,Vendor Four,INV-3002,8000.00,INR,2026-12-03T11:15:00Z\n" +
+		"TXN-NEG-A1,VND-FZ-5,Vendor Five,INV-4001,9500.00,INR,2026-12-04T08:00:00Z\n" +
+		"TXN-NEG-A2,VND-FZ-5,Vendor Five,INV-4002,9600.00,INR,2026-12-04T08:30:00Z\n" +
+		"TXN-NEG-T1,VND-FZ-6,Vendor Six,INV-5001,4200.00,INR,2026-10-01T10:00:00Z\n" +
+		"TXN-NEG-T2,VND-FZ-6,Vendor Six,INV-5002,4200.00,INR,2026-11-15T10:00:00Z\n" +
+		"TXN-NEG-S1,VND-FZ-7,Vendor Seven,INV-1001,6000.00,INR,2026-12-06T14:00:00Z\n" +
+		"TXN-NEG-S2,VND-FZ-7,Vendor Seven,INV-1010,6000.00,INR,2026-12-06T15:00:00Z\n"
+
+	if _, err := ingSvc.ImportCSV(ctx, "fuzzy_batch1.csv", []byte(csvBatch1)); err != nil {
+		t.Fatalf("fuzzy batch1 import failed: %v", err)
+	}
+
+	// Run exact detection first -> 1 exact_duplicate alert.
+	exactRun, err := svc.RunExactDuplicateDetection(ctx)
+	if err != nil {
+		t.Fatalf("exact detection failed: %v", err)
+	}
+	if exactRun.AlertsCreated != 1 {
+		t.Fatalf("expected 1 exact alert created, got %+v", exactRun)
+	}
+
+	// 1. First fuzzy detection run creates 2 pending near_duplicate alerts and skips exact match.
+	fuzzyRun1, err := svc.RunFuzzyDuplicateDetection(ctx)
+	if err != nil {
+		t.Fatalf("first fuzzy detection failed: %v", err)
+	}
+	if fuzzyRun1.Status != DetectionStatusCompleted ||
+		fuzzyRun1.TransactionsScanned != 14 ||
+		fuzzyRun1.CandidateGroups != 5 ||
+		fuzzyRun1.CandidatePairsExamined != 4 ||
+		fuzzyRun1.ExactMatchesSkipped != 1 ||
+		fuzzyRun1.SimilarityComparisons != 3 ||
+		fuzzyRun1.NearDuplicatePairs != 2 ||
+		fuzzyRun1.AlertsCreated != 2 ||
+		fuzzyRun1.AlertsAlreadyExisting != 0 {
+		t.Fatalf("unexpected fuzzyRun1 summary: %+v", fuzzyRun1)
+	}
+
+	// Verify DB defaults on near_duplicate alerts and unchanged exact_duplicate alert.
+	var nearCount, exactCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM alerts
+		WHERE alert_type = 'near_duplicate'
+		  AND status = 'pending'
+		  AND risk_score = 60
+		  AND severity = 'medium'
+		  AND rule_code IS NULL
+	`).Scan(&nearCount); err != nil {
+		t.Fatalf("count near_duplicate alerts: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM alerts
+		WHERE alert_type = 'exact_duplicate'
+		  AND status = 'pending'
+		  AND risk_score = 80
+		  AND severity = 'high'
+	`).Scan(&exactCount); err != nil {
+		t.Fatalf("count exact_duplicate alerts: %v", err)
+	}
+	if nearCount != 2 || exactCount != 1 {
+		t.Fatalf("expected 2 near_duplicate and 1 exact_duplicate alerts, got near=%d exact=%d", nearCount, exactCount)
+	}
+
+	// 2. Repeated fuzzy run is idempotent: 0 created, 2 skipped.
+	fuzzyRun2, err := svc.RunFuzzyDuplicateDetection(ctx)
+	if err != nil {
+		t.Fatalf("second fuzzy detection failed: %v", err)
+	}
+	if fuzzyRun2.AlertsCreated != 0 || fuzzyRun2.AlertsAlreadyExisting != 2 || fuzzyRun2.NearDuplicatePairs != 2 {
+		t.Fatalf("unexpected fuzzyRun2 summary: %+v", fuzzyRun2)
+	}
+
+	// 3. Preserve reviewed statuses (confirmed and dismissed) on near_duplicate reruns, plus exact_duplicate state.
+	var confirmedID, dismissedID int64
+	if err := pool.QueryRow(ctx, "SELECT id FROM alerts WHERE alert_type = 'near_duplicate' ORDER BY id ASC LIMIT 1").Scan(&confirmedID); err != nil {
+		t.Fatalf("lookup first near_duplicate alert: %v", err)
+	}
+	if err := pool.QueryRow(ctx, "SELECT id FROM alerts WHERE alert_type = 'near_duplicate' ORDER BY id DESC LIMIT 1").Scan(&dismissedID); err != nil {
+		t.Fatalf("lookup second near_duplicate alert: %v", err)
+	}
+
+	var confirmedUpdatedAt, dismissedUpdatedAt time.Time
+	if err := pool.QueryRow(ctx, `
+		UPDATE alerts
+		SET status = 'confirmed', risk_score = 90, reason = 'Confirmed near-duplicate invoice typo', updated_at = updated_at - INTERVAL '1 hour'
+		WHERE id = $1
+		RETURNING updated_at
+	`, confirmedID).Scan(&confirmedUpdatedAt); err != nil {
+		t.Fatalf("confirm near_duplicate alert: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		UPDATE alerts
+		SET status = 'dismissed', updated_at = updated_at - INTERVAL '2 hours'
+		WHERE id = $1
+		RETURNING updated_at
+	`, dismissedID).Scan(&dismissedUpdatedAt); err != nil {
+		t.Fatalf("dismiss near_duplicate alert: %v", err)
+	}
+
+	fuzzyRun3, err := svc.RunFuzzyDuplicateDetection(ctx)
+	if err != nil {
+		t.Fatalf("third fuzzy detection failed: %v", err)
+	}
+	if fuzzyRun3.AlertsCreated != 0 || fuzzyRun3.AlertsAlreadyExisting != 2 {
+		t.Fatalf("unexpected fuzzyRun3 summary: %+v", fuzzyRun3)
+	}
+
+	var gotStatus1, gotReason1, gotStatus2 string
+	var gotScore1 int16
+	var gotUpdated1, gotUpdated2 time.Time
+	if err := pool.QueryRow(ctx, "SELECT status, risk_score, reason, updated_at FROM alerts WHERE id = $1", confirmedID).Scan(&gotStatus1, &gotScore1, &gotReason1, &gotUpdated1); err != nil {
+		t.Fatalf("query confirmed alert: %v", err)
+	}
+	if err := pool.QueryRow(ctx, "SELECT status, updated_at FROM alerts WHERE id = $1", dismissedID).Scan(&gotStatus2, &gotUpdated2); err != nil {
+		t.Fatalf("query dismissed alert: %v", err)
+	}
+	if gotStatus1 != AlertStatusConfirmed || gotScore1 != 90 || gotReason1 != "Confirmed near-duplicate invoice typo" || !gotUpdated1.Equal(confirmedUpdatedAt) {
+		t.Fatalf("confirmed near_duplicate alert mutated: status=%s score=%d reason=%q", gotStatus1, gotScore1, gotReason1)
+	}
+	if gotStatus2 != AlertStatusDismissed || !gotUpdated2.Equal(dismissedUpdatedAt) {
+		t.Fatalf("dismissed near_duplicate alert mutated: status=%s", gotStatus2)
+	}
+
+	// 4. Cross-batch + newly imported matching transaction generates only new near_duplicate alerts.
+	csvBatch2 := testCSVHeader +
+		"TXN-FZ-5,VND-FZ-1,Meridian Office,INV-1002,5000.00,INR,2026-12-03T10:00:00Z\n"
+	if _, err := ingSvc.ImportCSV(ctx, "fuzzy_batch2.csv", []byte(csvBatch2)); err != nil {
+		t.Fatalf("fuzzy batch2 import failed: %v", err)
+	}
+
+	// VND-FZ-1 now has INV1001, INV1007, INV1002 -> INV1001-INV1002 (dist 1) & INV1007-INV1002 (dist 1) are 2 new pairs!
+	fuzzyRun4, err := svc.RunFuzzyDuplicateDetection(ctx)
+	if err != nil {
+		t.Fatalf("fourth fuzzy detection failed: %v", err)
+	}
+	if fuzzyRun4.TransactionsScanned != 15 || fuzzyRun4.NearDuplicatePairs != 4 || fuzzyRun4.AlertsCreated != 2 || fuzzyRun4.AlertsAlreadyExisting != 2 {
+		t.Fatalf("unexpected fuzzyRun4 summary: %+v", fuzzyRun4)
+	}
+
+	// 5. Reversed fuzzy pair protection via uq_alerts_pair_type.
+	csvBatch3 := testCSVHeader +
+		"TXN-FZ-REV1,VND-FZ-REV,Reversed Fuzzy Co,INV-8801,7500.00,INR,2026-12-09T10:00:00Z\n" +
+		"TXN-FZ-REV2,VND-FZ-REV,Reversed Fuzzy Co,INV-8802,7500.00,INR,2026-12-09T11:00:00Z\n"
+	if _, err := ingSvc.ImportCSV(ctx, "fuzzy_batch3.csv", []byte(csvBatch3)); err != nil {
+		t.Fatalf("fuzzy batch3 import failed: %v", err)
+	}
+	var revID1, revID2 int64
+	if err := pool.QueryRow(ctx, "SELECT id FROM transactions WHERE external_transaction_id = 'TXN-FZ-REV1'").Scan(&revID1); err != nil {
+		t.Fatalf("lookup revID1: %v", err)
+	}
+	if err := pool.QueryRow(ctx, "SELECT id FROM transactions WHERE external_transaction_id = 'TXN-FZ-REV2'").Scan(&revID2); err != nil {
+		t.Fatalf("lookup revID2: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO alerts (transaction_id, related_transaction_id, alert_type, risk_score, severity, reason, detection_details, status)
+		VALUES ($1, $2, 'near_duplicate', 60, 'medium', 'Pre-existing reversed fuzzy alert', '{}'::jsonb, 'confirmed')
+	`, revID2, revID1); err != nil {
+		t.Fatalf("seed reversed near_duplicate alert: %v", err)
+	}
+
+	fuzzyRun5, err := svc.RunFuzzyDuplicateDetection(ctx)
+	if err != nil {
+		t.Fatalf("fifth fuzzy detection failed: %v", err)
+	}
+	if fuzzyRun5.NearDuplicatePairs != 5 || fuzzyRun5.AlertsCreated != 0 || fuzzyRun5.AlertsAlreadyExisting != 5 {
+		t.Fatalf("expected reversed fuzzy pair to be skipped as existing, got %+v", fuzzyRun5)
+	}
+
+	// 6. Alert retrieval & filtering compatibility (near_duplicate, exact_duplicate, and combined).
+	nearList, err := svc.ListAlerts(ctx, AlertListQuery{Limit: 20, Offset: 0, AlertType: AlertTypeNearDuplicate})
+	if err != nil {
+		t.Fatalf("ListAlerts near_duplicate failed: %v", err)
+	}
+	exactList, err := svc.ListAlerts(ctx, AlertListQuery{Limit: 20, Offset: 0, AlertType: AlertTypeExactDuplicate})
+	if err != nil {
+		t.Fatalf("ListAlerts exact_duplicate failed: %v", err)
+	}
+	allList, err := svc.ListAlerts(ctx, AlertListQuery{Limit: 20, Offset: 0})
+	if err != nil {
+		t.Fatalf("ListAlerts combined failed: %v", err)
+	}
+	if len(nearList.Alerts) != 5 || len(exactList.Alerts) != 1 || len(allList.Alerts) != 6 {
+		t.Fatalf("unexpected alert counts: near=%d exact=%d all=%d", len(nearList.Alerts), len(exactList.Alerts), len(allList.Alerts))
+	}
+	for _, a := range nearList.Alerts {
+		if a.AlertType != AlertTypeNearDuplicate || !json.Valid(a.DetectionDetails) {
+			t.Fatalf("invalid near_duplicate alert row: %+v", a)
+		}
+	}
+}
+
+func TestPostgresIntegration_ConcurrentFuzzyAndMixedDetection(t *testing.T) {
+	pool, _, svc, ingSvc := setupDetectionIntegrationDB(t)
+	ctx := context.Background()
+
+	// 3 fuzzy-matching transactions (3 pairs) + 2 exact-matching transactions (1 pair).
+	csvBytes := []byte(testCSVHeader +
+		"TXN-CF-1,VND-CF-1,Conc Fuzzy Co,INV-1001,5000.00,INR,2026-12-01T10:00:00Z\n" +
+		"TXN-CF-2,VND-CF-1,Conc Fuzzy Co,INV-1002,5000.00,INR,2026-12-01T10:05:00Z\n" +
+		"TXN-CF-3,VND-CF-1,Conc Fuzzy Co,INV-1003,5000.00,INR,2026-12-01T10:10:00Z\n" +
+		"TXN-CE-1,VND-CE-1,Conc Exact Co,INV-9001,9000.00,INR,2026-12-01T11:00:00Z\n" +
+		"TXN-CE-2,VND-CE-1,Conc Exact Co,inv/9001,9000.00,INR,2026-12-01T11:05:00Z\n")
+
+	if _, err := ingSvc.ImportCSV(ctx, "concurrent_fuzzy.csv", csvBytes); err != nil {
+		t.Fatalf("seed import failed: %v", err)
+	}
+
+	// Phase 1: 8 concurrent fuzzy detection workers.
+	const workers = 8
+	var wg sync.WaitGroup
+	gate := make(chan struct{})
+	fuzzySummaries := make([]FuzzyDetectionSummary, workers)
+	fuzzyErrs := make([]error, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-gate
+			fuzzySummaries[idx], fuzzyErrs[idx] = svc.RunFuzzyDuplicateDetection(ctx)
+		}(i)
+	}
+	close(gate)
+	wg.Wait()
+
+	totalFuzzyCreated := 0
+	for i := 0; i < workers; i++ {
+		if fuzzyErrs[i] != nil {
+			t.Fatalf("fuzzy worker %d failed: %v", i, fuzzyErrs[i])
+		}
+		if fuzzySummaries[i].NearDuplicatePairs != 3 ||
+			fuzzySummaries[i].AlertsCreated+fuzzySummaries[i].AlertsAlreadyExisting != 3 {
+			t.Fatalf("fuzzy worker %d unexpected summary: %+v", i, fuzzySummaries[i])
+		}
+		totalFuzzyCreated += fuzzySummaries[i].AlertsCreated
+	}
+	if totalFuzzyCreated != 3 {
+		t.Fatalf("expected sum of AlertsCreated across 8 fuzzy workers to be 3, got %d", totalFuzzyCreated)
+	}
+
+	// Phase 2: concurrent exact + fuzzy workers after truncating alerts.
+	if _, err := pool.Exec(ctx, "TRUNCATE TABLE alerts RESTART IDENTITY"); err != nil {
+		t.Fatalf("truncate alerts for mixed concurrency test: %v", err)
+	}
+
+	var mixedWG sync.WaitGroup
+	mixedGate := make(chan struct{})
+	exactErrs := make([]error, 4)
+	mixedFuzzyErrs := make([]error, 4)
+	exactCreatedSum := 0
+	mixedFuzzyCreatedSum := 0
+	var sumMu sync.Mutex
+
+	for i := 0; i < 4; i++ {
+		mixedWG.Add(2)
+		go func(idx int) {
+			defer mixedWG.Done()
+			<-mixedGate
+			s, err := svc.RunExactDuplicateDetection(ctx)
+			exactErrs[idx] = err
+			sumMu.Lock()
+			exactCreatedSum += s.AlertsCreated
+			sumMu.Unlock()
+		}(i)
+		go func(idx int) {
+			defer mixedWG.Done()
+			<-mixedGate
+			s, err := svc.RunFuzzyDuplicateDetection(ctx)
+			mixedFuzzyErrs[idx] = err
+			sumMu.Lock()
+			mixedFuzzyCreatedSum += s.AlertsCreated
+			sumMu.Unlock()
+		}(i)
+	}
+	close(mixedGate)
+	mixedWG.Wait()
+
+	for i := 0; i < 4; i++ {
+		if exactErrs[i] != nil {
+			t.Fatalf("mixed exact worker %d failed: %v", i, exactErrs[i])
+		}
+		if mixedFuzzyErrs[i] != nil {
+			t.Fatalf("mixed fuzzy worker %d failed: %v", i, mixedFuzzyErrs[i])
+		}
+	}
+
+	var finalExact, finalNear int
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM alerts WHERE alert_type = 'exact_duplicate'").Scan(&finalExact); err != nil {
+		t.Fatalf("count exact alerts: %v", err)
+	}
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM alerts WHERE alert_type = 'near_duplicate'").Scan(&finalNear); err != nil {
+		t.Fatalf("count near alerts: %v", err)
+	}
+	if finalExact != 1 || exactCreatedSum != 1 || finalNear != 3 || mixedFuzzyCreatedSum != 3 {
+		t.Fatalf("unexpected mixed concurrency totals: finalExact=%d sumExact=%d finalNear=%d sumNear=%d", finalExact, exactCreatedSum, finalNear, mixedFuzzyCreatedSum)
+	}
+}
+
+func TestPostgresIntegration_FuzzyRollbackAndLimitsWithoutPartialAlerts(t *testing.T) {
+	pool, repo, svc, ingSvc := setupDetectionIntegrationDB(t)
+	ctx := context.Background()
+
+	csvBytes := []byte(testCSVHeader +
+		"TXN-FRB-1,VND-FRB-1,Alpha,INV-1001,1000.00,INR,2026-12-01T10:00:00Z\n" +
+		"TXN-FRB-2,VND-FRB-1,Alpha,INV-1002,1000.00,INR,2026-12-01T10:01:00Z\n" +
+		"TXN-FRB-3,VND-FRB-2,Beta,INV-2001,2000.00,INR,2026-12-01T10:02:00Z\n" +
+		"TXN-FRB-4,VND-FRB-2,Beta,INV-2002,2000.00,INR,2026-12-01T10:03:00Z\n")
+
+	if _, err := ingSvc.ImportCSV(ctx, "fuzzy_rollback.csv", csvBytes); err != nil {
+		t.Fatalf("seed import failed: %v", err)
+	}
+
+	var id1, id2, id3, id4 int64
+	_ = pool.QueryRow(ctx, "SELECT id FROM transactions WHERE external_transaction_id = 'TXN-FRB-1'").Scan(&id1)
+	_ = pool.QueryRow(ctx, "SELECT id FROM transactions WHERE external_transaction_id = 'TXN-FRB-2'").Scan(&id2)
+	_ = pool.QueryRow(ctx, "SELECT id FROM transactions WHERE external_transaction_id = 'TXN-FRB-3'").Scan(&id3)
+	_ = pool.QueryRow(ctx, "SELECT id FROM transactions WHERE external_transaction_id = 'TXN-FRB-4'").Scan(&id4)
+
+	validFirst, err := BuildNearDuplicateAlert(FuzzyDuplicateCandidate{
+		FirstTransactionID:         id1,
+		SecondTransactionID:        id2,
+		FirstNormalizedInvoiceRef:  "INV1001",
+		SecondNormalizedInvoiceRef: "INV1002",
+		Key:                        FuzzyGroupKey{VendorID: "VND-FRB-1", Currency: "INR", AmountMinor: 100000},
+		EditDistance:               1,
+		SimilarityPercent:          85.71,
+		TimeDifference:             time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("build first fuzzy alert: %v", err)
+	}
+	if _, err := repo.PersistDuplicateAlerts(ctx, []AlertToPersist{validFirst}); err != nil {
+		t.Fatalf("seed first fuzzy alert: %v", err)
+	}
+
+	validSecond, err := BuildNearDuplicateAlert(FuzzyDuplicateCandidate{
+		FirstTransactionID:         id3,
+		SecondTransactionID:        id4,
+		FirstNormalizedInvoiceRef:  "INV2001",
+		SecondNormalizedInvoiceRef: "INV2002",
+		Key:                        FuzzyGroupKey{VendorID: "VND-FRB-2", Currency: "INR", AmountMinor: 200000},
+		EditDistance:               1,
+		SimilarityPercent:          85.71,
+		TimeDifference:             time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("build second fuzzy alert: %v", err)
+	}
+	invalidFK := AlertToPersist{
+		TransactionID:        id3,
+		RelatedTransactionID: 999999999,
+		AlertType:            AlertTypeNearDuplicate,
+		RiskScore:            ProvisionalNearDuplicateRiskScore,
+		Severity:             ProvisionalNearDuplicateSeverity,
+		Status:               AlertStatusPending,
+		Reason:               NearDuplicateAlertReason,
+		DetectionDetails:     []byte(`{}`),
+	}
+
+	if _, err := repo.PersistDuplicateAlerts(ctx, []AlertToPersist{validSecond, invalidFK}); err == nil {
+		t.Fatal("expected FK constraint error during PersistDuplicateAlerts")
+	}
+
+	var totalAlerts int
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM alerts").Scan(&totalAlerts); err != nil {
+		t.Fatalf("count alerts after rollback: %v", err)
+	}
+	if totalAlerts != 1 {
+		t.Fatalf("expected 1 alert after rollback, got %d", totalAlerts)
+	}
+
+	// Now verify workload limit violation (comparison limit > 50,000) leaves zero partial alerts.
+	if err := resetIsolatedDetectionTestTables(ctx, pool); err != nil {
+		t.Fatalf("reset tables for fuzzy limit test: %v", err)
+	}
+
+	var batchID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO ingestion_batches (original_filename, file_hash, status, total_rows, accepted_rows, rejected_rows, completed_at)
+		VALUES ('fuzzy_limit.csv', $1, 'completed', 320, 320, 0, NOW())
+		RETURNING id
+	`, strings.Repeat("a", 64)).Scan(&batchID); err != nil {
+		t.Fatalf("insert synthetic batch: %v", err)
+	}
+
+	// 320 transactions in one group within 30 days -> 320*319/2 = 51,040 examined pairs > 50,000 limit.
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	rows := make([][]any, 320)
+	for i := 0; i < 320; i++ {
+		inv := fmt.Sprintf("INV%05d", i)
+		rows[i] = []any{
+			batchID,
+			fmt.Sprintf("TXN-FLIM-%04d", i),
+			"VND-FLIM",
+			"Fuzzy Limit Vendor",
+			inv,
+			inv,
+			int64(50000),
+			"INR",
+			now.Add(time.Duration(i) * time.Minute),
+		}
+	}
+	if _, err := pool.CopyFrom(
+		ctx,
+		pgx.Identifier{"transactions"},
+		[]string{
+			"ingestion_batch_id",
+			"external_transaction_id",
+			"vendor_id",
+			"vendor_name",
+			"invoice_reference",
+			"normalized_invoice_reference",
+			"amount_minor",
+			"currency",
+			"transaction_timestamp",
+		},
+		pgx.CopyFromRows(rows),
+	); err != nil {
+		t.Fatalf("bulk copy transactions: %v", err)
+	}
+
+	_, err = svc.RunFuzzyDuplicateDetection(ctx)
+	var limitErr *LimitError
+	if !errors.As(err, &limitErr) || limitErr.Code != ErrCodeFuzzyComparisonLimitExceeded {
+		t.Fatalf("expected %s, got %v", ErrCodeFuzzyComparisonLimitExceeded, err)
+	}
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM alerts").Scan(&totalAlerts); err != nil {
+		t.Fatalf("count alerts after limit error: %v", err)
+	}
+	if totalAlerts != 0 {
+		t.Fatalf("expected 0 partial alerts on fuzzy limit error, got %d", totalAlerts)
 	}
 }

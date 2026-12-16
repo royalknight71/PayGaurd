@@ -11,7 +11,7 @@ import (
 // Store defines the minimal persistence contract needed by the detection service.
 type Store interface {
 	LoadTransactionsForDetection(ctx context.Context, limit int) ([]TransactionSnapshot, error)
-	PersistExactDuplicateAlerts(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error)
+	PersistDuplicateAlerts(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error)
 	ListAlerts(ctx context.Context, query AlertListQuery) (AlertListResult, error)
 }
 
@@ -117,7 +117,7 @@ func (s *Service) RunExactDuplicateDetection(ctx context.Context) (DetectionSumm
 		alertsToPersist = append(alertsToPersist, alert)
 	}
 
-	outcome, err := s.store.PersistExactDuplicateAlerts(ctx, alertsToPersist)
+	outcome, err := s.store.PersistDuplicateAlerts(ctx, alertsToPersist)
 	if err != nil {
 		s.logger.ErrorContext(ctx, "exact duplicate alert persistence failed",
 			slog.String("detection_type", AlertTypeExactDuplicate),
@@ -148,6 +148,134 @@ func (s *Service) RunExactDuplicateDetection(ctx context.Context) (DetectionSumm
 		CandidatePairs:        analysis.CandidatePairs,
 		AlertsCreated:         outcome.AlertsCreated,
 		AlertsAlreadyExisting: outcome.AlertsAlreadyExisting,
+	}, nil
+}
+
+// RunFuzzyDuplicateDetection scans committed transactions, detects Levenshtein near-duplicate candidates
+// within financially comparable groups and the configured 30-day window, persists previously unseen
+// pending alerts atomically, and returns execution statistics.
+func (s *Service) RunFuzzyDuplicateDetection(ctx context.Context) (FuzzyDetectionSummary, error) {
+	start := time.Now()
+
+	snapshots, err := s.store.LoadTransactionsForDetection(ctx, MaxTransactionsPerRun+1)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "fuzzy duplicate detection failed to load transactions",
+			slog.String("detection_type", AlertTypeNearDuplicate),
+			slog.Duration("duration", time.Since(start)),
+			slog.String("error_category", "load_error"),
+			slog.String("error", err.Error()),
+		)
+		return FuzzyDetectionSummary{}, err
+	}
+
+	analysis, err := DetectFuzzyDuplicates(ctx, snapshots)
+	if err != nil {
+		var limitErr *LimitError
+		if errors.As(err, &limitErr) {
+			s.logger.WarnContext(ctx, "fuzzy duplicate detection rejected due to workload limit",
+				slog.String("detection_type", AlertTypeNearDuplicate),
+				slog.Duration("duration", time.Since(start)),
+				slog.Int("loaded_rows", len(snapshots)),
+				slog.String("error_category", "limit_exceeded"),
+				slog.String("code", limitErr.Code),
+			)
+			return FuzzyDetectionSummary{}, err
+		}
+
+		errCategory := "algorithm_error"
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			errCategory = "context_canceled"
+		}
+		s.logger.ErrorContext(ctx, "fuzzy duplicate detection algorithm failed",
+			slog.String("detection_type", AlertTypeNearDuplicate),
+			slog.Duration("duration", time.Since(start)),
+			slog.String("error_category", errCategory),
+			slog.String("error", err.Error()),
+		)
+		return FuzzyDetectionSummary{}, err
+	}
+
+	if analysis.NearDuplicatePairs == 0 {
+		s.logger.InfoContext(ctx, "fuzzy duplicate detection completed",
+			slog.String("detection_type", AlertTypeNearDuplicate),
+			slog.Duration("duration", time.Since(start)),
+			slog.Int("transactions_scanned", analysis.TransactionsScanned),
+			slog.Int("candidate_groups", analysis.CandidateGroups),
+			slog.Int("candidate_pairs_examined", analysis.CandidatePairsExamined),
+			slog.Int("exact_matches_skipped", analysis.ExactMatchesSkipped),
+			slog.Int("similarity_comparisons", analysis.SimilarityComparisons),
+			slog.Int("near_duplicate_pairs", 0),
+			slog.Int("alerts_created", 0),
+			slog.Int("alerts_already_existing", 0),
+		)
+		return FuzzyDetectionSummary{
+			Status:                 DetectionStatusCompleted,
+			TransactionsScanned:    analysis.TransactionsScanned,
+			CandidateGroups:        analysis.CandidateGroups,
+			CandidatePairsExamined: analysis.CandidatePairsExamined,
+			ExactMatchesSkipped:    analysis.ExactMatchesSkipped,
+			SimilarityComparisons:  analysis.SimilarityComparisons,
+			NearDuplicatePairs:     0,
+			AlertsCreated:          0,
+			AlertsAlreadyExisting:  0,
+		}, nil
+	}
+
+	alertsToPersist := make([]AlertToPersist, 0, len(analysis.Candidates))
+	for _, candidate := range analysis.Candidates {
+		alert, err := BuildNearDuplicateAlert(candidate)
+		if err != nil {
+			s.logger.ErrorContext(ctx, "failed to construct near-duplicate alert payload",
+				slog.String("detection_type", AlertTypeNearDuplicate),
+				slog.Duration("duration", time.Since(start)),
+				slog.String("error_category", "alert_build_error"),
+				slog.String("error", err.Error()),
+			)
+			return FuzzyDetectionSummary{}, fmt.Errorf("build near-duplicate alert: %w", err)
+		}
+		alertsToPersist = append(alertsToPersist, alert)
+	}
+
+	outcome, err := s.store.PersistDuplicateAlerts(ctx, alertsToPersist)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "near-duplicate alert persistence failed",
+			slog.String("detection_type", AlertTypeNearDuplicate),
+			slog.Duration("duration", time.Since(start)),
+			slog.Int("transactions_scanned", analysis.TransactionsScanned),
+			slog.Int("candidate_groups", analysis.CandidateGroups),
+			slog.Int("candidate_pairs_examined", analysis.CandidatePairsExamined),
+			slog.Int("exact_matches_skipped", analysis.ExactMatchesSkipped),
+			slog.Int("similarity_comparisons", analysis.SimilarityComparisons),
+			slog.Int("near_duplicate_pairs", analysis.NearDuplicatePairs),
+			slog.String("error_category", "persistence_error"),
+			slog.String("error", err.Error()),
+		)
+		return FuzzyDetectionSummary{}, err
+	}
+
+	s.logger.InfoContext(ctx, "fuzzy duplicate detection completed",
+		slog.String("detection_type", AlertTypeNearDuplicate),
+		slog.Duration("duration", time.Since(start)),
+		slog.Int("transactions_scanned", analysis.TransactionsScanned),
+		slog.Int("candidate_groups", analysis.CandidateGroups),
+		slog.Int("candidate_pairs_examined", analysis.CandidatePairsExamined),
+		slog.Int("exact_matches_skipped", analysis.ExactMatchesSkipped),
+		slog.Int("similarity_comparisons", analysis.SimilarityComparisons),
+		slog.Int("near_duplicate_pairs", analysis.NearDuplicatePairs),
+		slog.Int("alerts_created", outcome.AlertsCreated),
+		slog.Int("alerts_already_existing", outcome.AlertsAlreadyExisting),
+	)
+
+	return FuzzyDetectionSummary{
+		Status:                 DetectionStatusCompleted,
+		TransactionsScanned:    analysis.TransactionsScanned,
+		CandidateGroups:        analysis.CandidateGroups,
+		CandidatePairsExamined: analysis.CandidatePairsExamined,
+		ExactMatchesSkipped:    analysis.ExactMatchesSkipped,
+		SimilarityComparisons:  analysis.SimilarityComparisons,
+		NearDuplicatePairs:     analysis.NearDuplicatePairs,
+		AlertsCreated:          outcome.AlertsCreated,
+		AlertsAlreadyExisting:  outcome.AlertsAlreadyExisting,
 	}, nil
 }
 

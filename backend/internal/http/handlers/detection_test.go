@@ -16,12 +16,20 @@ import (
 )
 
 type fakeDetectionService struct {
-	runFn  func(ctx context.Context) (detection.DetectionSummary, error)
-	listFn func(ctx context.Context, query detection.AlertListQuery) (detection.AlertListResult, error)
+	runFn      func(ctx context.Context) (detection.DetectionSummary, error)
+	runFuzzyFn func(ctx context.Context) (detection.FuzzyDetectionSummary, error)
+	listFn     func(ctx context.Context, query detection.AlertListQuery) (detection.AlertListResult, error)
 }
 
 func (f *fakeDetectionService) RunExactDuplicateDetection(ctx context.Context) (detection.DetectionSummary, error) {
 	return f.runFn(ctx)
+}
+
+func (f *fakeDetectionService) RunFuzzyDuplicateDetection(ctx context.Context) (detection.FuzzyDetectionSummary, error) {
+	if f.runFuzzyFn == nil {
+		return detection.FuzzyDetectionSummary{}, nil
+	}
+	return f.runFuzzyFn(ctx)
 }
 
 func (f *fakeDetectionService) ListAlerts(ctx context.Context, query detection.AlertListQuery) (detection.AlertListResult, error) {
@@ -287,6 +295,182 @@ func TestDetectionHandler_ListAlerts(t *testing.T) {
 		}
 		if strings.Contains(rec.Body.String(), "5433") {
 			t.Fatalf("raw DB error leaked to client: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("accepts near_duplicate alert_type filter and combined retrieval", func(t *testing.T) {
+		relID := int64(13)
+		relExt := "TXN-FUZ-002"
+		now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+
+		svc := &fakeDetectionService{
+			listFn: func(_ context.Context, q detection.AlertListQuery) (detection.AlertListResult, error) {
+				if q.AlertType == detection.AlertTypeNearDuplicate {
+					return detection.AlertListResult{
+						Alerts: []detection.Alert{
+							{
+								ID:                           3,
+								AlertType:                    detection.AlertTypeNearDuplicate,
+								TransactionID:                12,
+								RelatedTransactionID:         &relID,
+								ExternalTransactionID:        "TXN-FUZ-001",
+								RelatedExternalTransactionID: &relExt,
+								RiskScore:                    detection.ProvisionalNearDuplicateRiskScore,
+								Severity:                     detection.ProvisionalNearDuplicateSeverity,
+								Status:                       detection.AlertStatusPending,
+								Reason:                       detection.NearDuplicateAlertReason,
+								DetectionDetails:             json.RawMessage(`{"algorithm":"levenshtein_fuzzy_match","edit_distance":1,"similarity_percent":85.71}`),
+								CreatedAt:                    now,
+								UpdatedAt:                    now,
+							},
+						},
+						Limit:  q.Limit,
+						Offset: q.Offset,
+					}, nil
+				}
+				return detection.AlertListResult{
+					Alerts: []detection.Alert{
+						{ID: 3, AlertType: detection.AlertTypeNearDuplicate, DetectionDetails: json.RawMessage(`{}`)},
+						{ID: 1, AlertType: detection.AlertTypeExactDuplicate, DetectionDetails: json.RawMessage(`{}`)},
+					},
+					Limit:  q.Limit,
+					Offset: q.Offset,
+				}, nil
+			},
+		}
+
+		h := NewDetectionHandler(svc, logger)
+		reqFuzzy := httptest.NewRequest(http.MethodGet, "/api/v1/alerts?alert_type=near_duplicate", nil)
+		recFuzzy := httptest.NewRecorder()
+		h.ListAlerts(recFuzzy, reqFuzzy)
+		if recFuzzy.Code != http.StatusOK || !strings.Contains(recFuzzy.Body.String(), `"near_duplicate"`) {
+			t.Fatalf("unexpected near_duplicate response: %d %s", recFuzzy.Code, recFuzzy.Body.String())
+		}
+
+		reqCombined := httptest.NewRequest(http.MethodGet, "/api/v1/alerts?limit=20&offset=0", nil)
+		recCombined := httptest.NewRecorder()
+		h.ListAlerts(recCombined, reqCombined)
+		if recCombined.Code != http.StatusOK ||
+			!strings.Contains(recCombined.Body.String(), `"near_duplicate"`) ||
+			!strings.Contains(recCombined.Body.String(), `"exact_duplicate"`) {
+			t.Fatalf("unexpected combined response: %d %s", recCombined.Code, recCombined.Body.String())
+		}
+	})
+}
+
+func TestDetectionHandler_RunFuzzyDetection(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("success returns 200 with fuzzy detection summary", func(t *testing.T) {
+		svc := &fakeDetectionService{
+			runFuzzyFn: func(ctx context.Context) (detection.FuzzyDetectionSummary, error) {
+				if _, ok := ctx.Deadline(); !ok {
+					t.Error("expected bounded context deadline")
+				}
+				return detection.FuzzyDetectionSummary{
+					Status:                 detection.DetectionStatusCompleted,
+					TransactionsScanned:    23,
+					CandidateGroups:        6,
+					CandidatePairsExamined: 5,
+					ExactMatchesSkipped:    2,
+					SimilarityComparisons:  3,
+					NearDuplicatePairs:     2,
+					AlertsCreated:          2,
+					AlertsAlreadyExisting:  0,
+				}, nil
+			},
+		}
+
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/detection/fuzzy", nil)
+		rec := httptest.NewRecorder()
+		h.RunFuzzyDetection(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		var got detection.FuzzyDetectionSummary
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("invalid json: %v", err)
+		}
+		if got.TransactionsScanned != 23 || got.NearDuplicatePairs != 2 || got.AlertsCreated != 2 || got.Status != "completed" {
+			t.Fatalf("unexpected fuzzy summary: %+v", got)
+		}
+	})
+
+	t.Run("zero-result fuzzy detection returns 200", func(t *testing.T) {
+		svc := &fakeDetectionService{
+			runFuzzyFn: func(_ context.Context) (detection.FuzzyDetectionSummary, error) {
+				return detection.FuzzyDetectionSummary{Status: detection.DetectionStatusCompleted}, nil
+			},
+		}
+
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/detection/fuzzy", nil)
+		rec := httptest.NewRecorder()
+		h.RunFuzzyDetection(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+	})
+
+	t.Run("fuzzy limit errors map to 422", func(t *testing.T) {
+		codes := []string{
+			detection.ErrCodeTransactionLimitExceeded,
+			detection.ErrCodeFuzzyComparisonLimitExceeded,
+			detection.ErrCodeFuzzyComputationLimitExceeded,
+			detection.ErrCodePairLimitExceeded,
+		}
+		for _, code := range codes {
+			svc := &fakeDetectionService{
+				runFuzzyFn: func(_ context.Context) (detection.FuzzyDetectionSummary, error) {
+					return detection.FuzzyDetectionSummary{}, &detection.LimitError{
+						HTTPStatus: http.StatusUnprocessableEntity,
+						Code:       code,
+						Message:    "workload limit exceeded",
+					}
+				},
+			}
+			h := NewDetectionHandler(svc, logger)
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/detection/fuzzy", nil)
+			rec := httptest.NewRecorder()
+			h.RunFuzzyDetection(rec, req)
+
+			if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), code) {
+				t.Fatalf("expected 422 with code %s, got %d (%s)", code, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("unexpected error returns sanitized 500", func(t *testing.T) {
+		svc := &fakeDetectionService{
+			runFuzzyFn: func(_ context.Context) (detection.FuzzyDetectionSummary, error) {
+				return detection.FuzzyDetectionSummary{}, errors.New("FATAL: password authentication failed (SQLSTATE 28P01)")
+			},
+		}
+
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/detection/fuzzy", nil)
+		rec := httptest.NewRecorder()
+		h.RunFuzzyDetection(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500, got %d", rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "SQLSTATE") || strings.Contains(rec.Body.String(), "password") {
+			t.Fatalf("raw DB error leaked to client: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("nil service returns 503", func(t *testing.T) {
+		h := NewDetectionHandler(nil, logger)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/detection/fuzzy", nil)
+		rec := httptest.NewRecorder()
+		h.RunFuzzyDetection(rec, req)
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503, got %d", rec.Code)
 		}
 	})
 }
