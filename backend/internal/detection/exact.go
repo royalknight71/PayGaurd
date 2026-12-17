@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"time"
 )
 
 // ErrInvalidTransactionID is returned when a transaction snapshot has a non-positive internal ID.
@@ -101,6 +102,12 @@ func DetectExactDuplicatesWithLimits(transactions []TransactionSnapshot, maxTran
 				if b.ID < a.ID {
 					first, second = b, a
 				}
+				var timeDiff time.Duration
+				if second.TransactionTimestamp.Before(first.TransactionTimestamp) {
+					timeDiff = first.TransactionTimestamp.Sub(second.TransactionTimestamp)
+				} else {
+					timeDiff = second.TransactionTimestamp.Sub(first.TransactionTimestamp)
+				}
 
 				candidates = append(candidates, DuplicateCandidate{
 					FirstTransactionID:          first.ID,
@@ -113,6 +120,7 @@ func DetectExactDuplicatesWithLimits(transactions []TransactionSnapshot, maxTran
 						Currency:                   first.Currency,
 						AmountMinor:                first.AmountMinor,
 					},
+					TimeDifference: timeDiff,
 				})
 			}
 		}
@@ -158,12 +166,27 @@ func CountGroupPairs(groupSize int) (int, bool) {
 }
 
 // BuildExactDuplicateAlert constructs an explainable pending exact_duplicate alert payload
-// for a canonical duplicate candidate pair.
+// using the default Day 5 risk scoring policy.
 func BuildExactDuplicateAlert(candidate DuplicateCandidate) (AlertToPersist, error) {
+	return BuildExactDuplicateAlertWithPolicy(candidate, DefaultRiskPolicy())
+}
+
+// BuildExactDuplicateAlertWithPolicy constructs an explainable pending exact_duplicate alert payload
+// using the supplied RiskPolicy for deterministic risk scoring and severity classification.
+func BuildExactDuplicateAlertWithPolicy(candidate DuplicateCandidate, policy RiskPolicy) (AlertToPersist, error) {
 	firstID := min(candidate.FirstTransactionID, candidate.SecondTransactionID)
 	secondID := max(candidate.FirstTransactionID, candidate.SecondTransactionID)
 	if firstID <= 0 || secondID <= 0 || firstID == secondID {
 		return AlertToPersist{}, ErrInvalidTransactionID
+	}
+
+	normalized := candidate
+	normalized.FirstTransactionID = firstID
+	normalized.SecondTransactionID = secondID
+
+	assessment, err := AssessExactDuplicate(policy, normalized)
+	if err != nil {
+		return AlertToPersist{}, err
 	}
 
 	details := ExactDuplicateDetails{
@@ -177,7 +200,9 @@ func BuildExactDuplicateAlert(candidate DuplicateCandidate) (AlertToPersist, err
 		NormalizedInvoiceReference: candidate.Key.NormalizedInvoiceReference,
 		Currency:                   candidate.Key.Currency,
 		AmountMinor:                candidate.Key.AmountMinor,
+		TimeDifferenceSeconds:      int64(normalized.TimeDifference / time.Second),
 		Algorithm:                  ExactMatchAlgorithmName,
+		RiskAssessment:             &assessment,
 	}
 	detailsJSON, err := json.Marshal(details)
 	if err != nil {
@@ -188,8 +213,8 @@ func BuildExactDuplicateAlert(candidate DuplicateCandidate) (AlertToPersist, err
 		TransactionID:        firstID,
 		RelatedTransactionID: secondID,
 		AlertType:            AlertTypeExactDuplicate,
-		RiskScore:            ProvisionalExactDuplicateRiskScore,
-		Severity:             ProvisionalExactDuplicateSeverity,
+		RiskScore:            assessment.FinalScore,
+		Severity:             assessment.Severity,
 		Status:               AlertStatusPending,
 		Reason:               ExactDuplicateAlertReason,
 		DetectionDetails:     detailsJSON,

@@ -14,11 +14,11 @@ PayGuard addresses this by ingesting vendor payment records, normalizing monetar
 
 ---
 
-## Current Implementation Status (Day 4)
+## Current Implementation Status (Day 5)
 
-PayGuard is being built incrementally over a 9-day roadmap. **Days 1, 2, 3, and 4 are implemented.** Rule-based anomaly detection, configurable risk scoring, manual alert review, and the React dashboard UI are **not implemented yet** (scheduled for Days 5–9).
+PayGuard is being built incrementally over a 9-day roadmap. **Days 1, 2, 3, 4, and 5 are implemented.** Manual alert review, audit trail workflows, and the React dashboard UI are **not implemented yet** (scheduled for Days 6–9).
 
-### Implemented (Days 1–4)
+### Implemented (Days 1–5)
 - **Day 1 Foundation:**
   - Financial domain fundamentals, requirements, HLD, LLD, database design, engineering decision log, and Day 1 interview learning notes under `docs/`
   - Versioned PostgreSQL 16 schema migrations (`000001_initial_schema.*` and `000002_alert_deduplication_and_rules.*`) and `docker-compose.yml`
@@ -30,7 +30,7 @@ PayGuard is being built incrementally over a 9-day roadmap. **Days 1, 2, 3, and 
   - Composite matching key (`DuplicateKey`: `VendorID`, `NormalizedInvoiceReference`, `Currency`, `AmountMinor`) grouped via Go HashMap (`map[DuplicateKey][]TransactionSnapshot`) across all committed batches
   - Canonical unordered pair generation (`FirstTransactionID < SecondTransactionID`) with self-pair prevention and deterministic sorting
   - Candidate explosion protection (`MaxTransactionsPerRun = 10,000`, `MaxCandidatePairsPerRun = 10,000`, overflow-safe `CountGroupPairs`, HTTP `422` rejection without partial persistence)
-  - Explainable `exact_duplicate` alerts (`status = 'pending'`, provisional `risk_score = 80`, `severity = 'high'`, structured `detection_details` JSONB)
+  - Explainable `exact_duplicate` alerts (`status = 'pending'`, centralized Day 5 weighted scoring, structured `detection_details` JSONB)
   - Transactional PostgreSQL persistence with `INSERT ... ON CONFLICT ... DO NOTHING` targeting `uq_alerts_pair_type`, guaranteeing idempotency across reruns and concurrent requests while preserving reviewed (`confirmed`/`dismissed`) alert states
   - REST endpoints: `POST /api/v1/detection/exact` and bounded `GET /api/v1/alerts` (`limit`, `offset`, `alert_type`)
 - **Day 4 Fuzzy Near-Duplicate Payment Detection Engine (`internal/detection/levenshtein.go`, `internal/detection/fuzzy.go`):**
@@ -39,11 +39,17 @@ PayGuard is being built incrementally over a 9-day roadmap. **Days 1, 2, 3, and 
   - Financially comparable candidate grouping (`FuzzyGroupKey`: `VendorID`, `Currency`, `AmountMinor`, excluding invoice reference), deterministic sorting by `(TransactionTimestamp, ID)`, and inclusive `30 * 24h` elapsed time-window filtering with early loop termination
   - Exact normalized invoice match exclusion (without querying `alerts`), minimum 5-code-point invoice length check, and safe `|lenA - lenB|` pre-filtering before DP
   - Workload budgets (`MaxTransactionsPerRun = 10,000`, `MaxFuzzyComparisonsPerRun = 50,000`, `MaxFuzzyDPCellsPerRun = 20,000,000`, `MaxCandidatePairsPerRun = 10,000`, HTTP `422` rejection with zero partial persistence)
-  - Explainable `near_duplicate` alerts (`status = 'pending'`, provisional `risk_score = 60`, `severity = 'medium'`, structured `detection_details` JSONB) reusing shared `PersistDuplicateAlerts` and `GET /api/v1/alerts?alert_type=near_duplicate`
+  - Explainable `near_duplicate` alerts (`status = 'pending'`, centralized Day 5 weighted scoring, structured `detection_details` JSONB) reusing shared `PersistDuplicateAlerts` and `GET /api/v1/alerts?alert_type=near_duplicate`
   - REST endpoint: `POST /api/v1/detection/fuzzy`
+- **Day 5 Rule-Based Anomaly Detection & Configurable Risk Scoring (`internal/detection/anomaly.go`, `internal/detection/risk.go`, `internal/config/config.go`):**
+  - Vendor history grouping (`VendorHistoryKey`: `VendorID`, `Currency`) across differing amounts and invoice references, sorted deterministically by `(TransactionTimestamp, ID)` with strictly causal preceding-only baselines (zero future-data leakage)
+  - **Rule 1 (`HIGH_PAYMENT_FREQUENCY`):** Two-pointer sliding window flagging the 3rd+ distinct payment to the same vendor and currency within an inclusive `24`-hour elapsed window
+  - **Rule 2 (`UNUSUAL_PAYMENT_AMOUNT`):** Bounded recent-history baseline (`5..20` most recent preceding payments within an inclusive `90`-day lookback) using lower median (`amounts[(n-1)/2]`), minimum eligible amount `INR 10,000` (`1,000,000` paise), and overflow-safe integer quotient check `currentAmountMinor / medianAmountMinor >= 3`
+  - **Centralized Configurable Risk Scoring (`risk_policy_v1`):** Startup-validated environment weights (`RISK_*` in `0..100`), pure scoring across `exact_duplicate`, `near_duplicate`, `HIGH_PAYMENT_FREQUENCY`, and `UNUSUAL_PAYMENT_AMOUNT`, `0–100` score clamping, four-tier severity (`low`, `medium`, `high`, `critical`), explainable `risk_assessment` factor breakdown, and immutable historical alert preservation (pre-Day 5 scores remain untouched)
+  - Atomic rule-level persistence (`PersistAnomalyAlerts` targeting `uq_alerts_rule_single` with `related_transaction_id = NULL`) allowing multiple distinct `rule_code` findings on the same transaction
+  - REST endpoint: `POST /api/v1/detection/anomalies` and `GET /api/v1/alerts?alert_type=rule_anomaly`
 
-### Planned Features (Days 5–9)
-- **Day 5:** Rule-based anomaly detection (`rule_anomaly`) and explainable weighted risk scoring (`0–100`)
+### Planned Features (Days 6–9)
 - **Day 6:** React + TypeScript + Tailwind CSS + Recharts analytics dashboard (`frontend/`)
 - **Day 7:** Manual exception review workflow, audit trail logging, and downloadable reports
 - **Day 8:** Synthetic dataset evaluation, integration testing, and performance benchmarking
@@ -68,7 +74,7 @@ PayGuard is being built incrementally over a 9-day roadmap. **Days 1, 2, 3, and 
 React Dashboard (Day 6+)
        |
        v
-Go REST API (net/http) [Days 1–4]
+Go REST API (net/http) [Days 1–5]
        |
        v
 Application Services
@@ -77,12 +83,12 @@ Application Services
        +-- Detection Engine (Days 3–5)
        |      +-- Exact Duplicate Detection [Day 3]
        |      +-- Fuzzy Matching (Levenshtein) [Day 4]
-       |      +-- Rule-Based Anomaly Detection (Day 5)
-       +-- Risk Scoring Module (Day 5)
+       |      +-- Rule-Based Anomaly Detection [Day 5]
+       +-- Risk Scoring Module [Day 5]
        +-- Review and Audit Module (Day 7)
        |
        v
-PostgreSQL 16 (pgxpool) [Days 1–4]
+PostgreSQL 16 (pgxpool) [Days 1–5]
 ```
 
 See [docs/architecture.md](docs/architecture.md), [docs/low-level-design.md](docs/low-level-design.md), and [docs/database-design.md](docs/database-design.md) for details.
@@ -191,7 +197,27 @@ These thresholds are conservative initial MVP heuristics, not empirically valida
 
 ---
 
-## REST API Endpoints (Days 1–4)
+## Rule-Based Anomaly Detection & Risk Scoring Engine (Day 5)
+
+### Vendor History Grouping & Ordering
+`DetectAnomalies` (`internal/detection/anomaly.go`) groups committed transactions by `VendorHistoryKey{VendorID, Currency}` (intentionally omitting amount and invoice reference so disparate payments to the same vendor are analyzed together), then sorts each group deterministically by `(TransactionTimestamp ASC, ID ASC)`. Only strictly preceding elements (`index < right`) form a transaction's historical baseline—preventing future-data leakage.
+
+### Rule 1: `HIGH_PAYMENT_FREQUENCY`
+- **Condition:** Flags a transaction when it is the **3rd or subsequent** distinct persisted payment to the same `(VendorID, Currency)` within an inclusive rolling `24`-hour elapsed window (`[T - 24h, T]`).
+- **Algorithm:** Monotonic two-pointer sliding window (`freqLeft`, `right`) over timestamp-sorted vendor buckets (`O(N)` scanning after sorting, `O(1)` extra window state).
+
+### Rule 2: `UNUSUAL_PAYMENT_AMOUNT`
+- **Condition:** Flags a transaction when:
+  1. `amount_minor >= 1,000,000` (INR `10,000`),
+  2. At least `5` preceding payments exist within an inclusive `90`-day elapsed lookback window (`[T - 90*24h, T)`), using at most the `20` most recent eligible observations, and
+  3. `currentAmountMinor / historicalMedianMinor >= 3` (overflow-safe integer quotient against the **lower median** `sorted[(len-1)/2]`, excluding the current transaction).
+
+### Centralized Configurable Risk Scoring (`risk_policy_v1`)
+`internal/detection/risk.go` scores all newly generated alerts (`exact_duplicate`, `near_duplicate`, `HIGH_PAYMENT_FREQUENCY`, `UNUSUAL_PAYMENT_AMOUNT`) using immutable startup-validated environment weights (`RISK_*` in `0..100`), clamps `final_score = min(100, raw_score)`, maps severity (`0–39: low`, `40–69: medium`, `70–89: high`, `90–100: critical`), and records a structured `risk_assessment` factor breakdown inside `detection_details`. Pre-existing Day 3/4 alerts retain their original scores, evidence, statuses, and `updated_at` timestamps (`ON CONFLICT DO NOTHING`—no bulk rescoring).
+
+---
+
+## REST API Endpoints (Days 1–5)
 
 ### 1. Health & Readiness (Day 1)
 - `GET /health` -> `200`: `{"status":"ok","service":"payguard"}`
@@ -299,7 +325,26 @@ Returns `422` (`DETECTION_TRANSACTION_LIMIT_EXCEEDED` or `DETECTION_PAIR_LIMIT_E
 ```
 Returns `422` (`DETECTION_TRANSACTION_LIMIT_EXCEEDED`, `FUZZY_COMPARISON_LIMIT_EXCEEDED`, `FUZZY_COMPUTATION_LIMIT_EXCEEDED`, or `DETECTION_PAIR_LIMIT_EXCEEDED`) if workload limits are exceeded, or `500` on unexpected internal errors.
 
-### 6. List Alerts (Days 3–4)
+### 6. Trigger Rule-Based Anomaly Detection (Day 5)
+`POST /api/v1/detection/anomalies` (no request body required)
+
+**First Run Response (`200 OK`, illustrative after importing `anomaly_detection_scenarios.csv`):**
+```json
+{
+  "status": "completed",
+  "transactions_scanned": 28,
+  "vendor_groups": 13,
+  "rules_evaluated": 2,
+  "high_payment_frequency_candidates": 1,
+  "unusual_payment_amount_candidates": 1,
+  "anomaly_candidates": 2,
+  "alerts_created": 2,
+  "alerts_already_existing": 0
+}
+```
+Returns `422` (`DETECTION_TRANSACTION_LIMIT_EXCEEDED` or `ANOMALY_CANDIDATE_LIMIT_EXCEEDED`) if workload limits are exceeded, or `500` on unexpected internal errors.
+
+### 7. List Alerts (Days 3–5)
 `GET /api/v1/alerts?limit=20&offset=0` (optional `alert_type`: `exact_duplicate`, `near_duplicate`, or `rule_anomaly`)
 
 **Exact Duplicate Example (`alert_type=exact_duplicate`):**
@@ -393,6 +438,7 @@ Returns `400` (`INVALID_LIMIT`, `INVALID_OFFSET`, `INVALID_ALERT_TYPE`) for inva
 | [detection_scenarios.csv](data/samples/detection_scenarios.csv) | Different vendors (`VND-501`/`VND-502`), different amounts (`12000`/`12500`), 3-way matching group (`VND-504` -> 3 pairs), and cross-batch seed (`TXN-SCN-008`) | `8` accepted rows; `1` duplicate group (`3` pairs) internally |
 | [cross_batch_duplicate.csv](data/samples/cross_batch_duplicate.csv) | Single transaction (`TXN-CB-001`) matching `TXN-SCN-008` in a separate batch | `1` accepted row; `1` cross-batch exact duplicate pair when combined with `detection_scenarios.csv` |
 | [fuzzy_duplicate_candidates.csv](data/samples/fuzzy_duplicate_candidates.csv) | 12 synthetic transactions covering substitution (`INV-1001`/`INV-1007`), insertion (`INV-2001`/`INV-20001`), different vendor, different amount, >30-day window, and <80% similarity (`INV-1001`/`INV-1010`) | `12` accepted rows; `2` qualifying `near_duplicate` pairs (`TXN-FUZ-001`/`002` and `TXN-FUZ-003`/`004`) |
+| [anomaly_detection_scenarios.csv](data/samples/anomaly_detection_scenarios.csv) | 12 synthetic transactions covering 24h high-frequency burst (`TXN-ANO-001..003`), 90d historical median outlier (`TXN-ANO-004..009`), normal 2-payment vendor (`TXN-ANO-010..011`), and insufficient history (`TXN-ANO-012`) | `12` accepted rows; `2` qualifying `rule_anomaly` alerts (`TXN-ANO-003` at `45`/`medium`, `TXN-ANO-009` at `70`/`high`); `0` duplicate pairs |
 
 ---
 
@@ -443,7 +489,8 @@ curl.exe -X POST "http://127.0.0.1:18080/api/v1/transactions/import" -F "file=@d
 curl.exe "http://127.0.0.1:18080/api/v1/ingestion/batches/1"
 curl.exe -X POST "http://127.0.0.1:18080/api/v1/detection/exact"
 curl.exe -X POST "http://127.0.0.1:18080/api/v1/detection/fuzzy"
-curl.exe "http://127.0.0.1:18080/api/v1/alerts?alert_type=near_duplicate"
+curl.exe -X POST "http://127.0.0.1:18080/api/v1/detection/anomalies"
+curl.exe "http://127.0.0.1:18080/api/v1/alerts?alert_type=rule_anomaly"
 curl.exe "http://127.0.0.1:18080/api/v1/alerts?limit=20&offset=0"
 ```
 
@@ -500,6 +547,7 @@ go test -race -count=1 ./...
 - [Day 2 Learning & Interview Notes](docs/day-02-learning-notes.md)
 - [Day 3 Learning & Interview Notes](docs/day-03-learning-notes.md)
 - [Day 4 Learning & Interview Notes](docs/day-04-learning-notes.md)
+- [Day 5 Learning & Interview Notes](docs/day-05-learning-notes.md)
 
 ---
 
@@ -510,9 +558,9 @@ go test -race -count=1 ./...
 - **Synchronous bounded ingestion:** Uploads are processed in memory up to `5 MiB` / `10,000` rows per request using individual transactional `INSERT` statements; multi-million-row bulk imports are out of MVP scope.
 - **Incomplete batch rollback:** Unexpected DB/application errors roll back the entire ingestion transaction so failed batches are retryable and incomplete batches are not persisted.
 - **Replay statistics only:** Replayed uploads (`replayed: true`) return persisted batch counts without historical row-level error arrays.
-- **Provisional risk scores & potential false positives/negatives:** Day 3 exact duplicate alerts assign `risk_score = 80` (`high`) and Day 4 fuzzy alerts assign `risk_score = 60` (`medium`). Conservative fuzzy heuristics (`vendor_id` + exact `amount_minor` + 30-day window + edit distance `1..2` + `>= 80%` similarity + min length `5`) can miss genuine duplicates with different amounts, vendor aliases, or longer typos (false negatives) while still surfacing legitimate similar-numbered invoices (false positives). All alerts represent **potential** duplicate payments requiring human review, not confirmed fraud.
-- **Bounded synchronous detection:** Exact detection scans at most `10,000` transactions and `10,000` candidate pairs per run; fuzzy detection additionally bounds examined in-window comparisons to `50,000` and cumulative DP cells to `20,000,000` per run. Larger cumulative tables will require indexed SQL pre-filtering or asynchronous batched processing.
-- **Remaining roadmap:** Anomaly rules (`rule_anomaly`), configurable risk scoring, manual alert review, and the React dashboard are not implemented yet (Days 5–7).
+- **Heuristic risk scores & potential false positives/negatives:** Risk weights (`risk_policy_v1`) are configurable heuristics for alert prioritization, not calibrated fraud probabilities. Pre-Day 5 alerts retain their original provisional scores (`80`/`high` and `60`/`medium`) without `risk_assessment` metadata unless re-evaluated in a future version. Conservative fuzzy and rule thresholds can miss edge cases (false negatives) while still flagging legitimate recurring bursts or seasonal vendor spikes (false positives). All alerts represent **potential** issues requiring human review, not confirmed fraud.
+- **Bounded synchronous detection:** Exact, fuzzy, and anomaly detection scan at most `10,000` transactions per run (`10,000` exact/fuzzy/anomaly candidate limits; fuzzy detection additionally caps comparisons at `50,000` and DP cells at `20,000,000`). Larger cumulative tables will require indexed SQL pre-filtering or asynchronous batched processing.
+- **Remaining roadmap:** Manual alert review, audit trail writes, reporting exports, and the React dashboard are not implemented yet (Days 6–7).
 
 ## Disclaimer
 

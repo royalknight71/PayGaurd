@@ -17,26 +17,24 @@ Interfaces in Go are defined **at the consumer only when needed** for decoupling
 
 ## 2. Module Responsibilities
 
-### Implemented in Days 1–4
+### Implemented in Days 1–5
 
 | Package | Responsibility |
 |---|---|
-| `cmd/server/main.go` | Application entry point: loads config, initializes `slog` logger, opens `pgxpool`, wires `ingestion` and `detection` repositories and services, configures HTTP router & bounded timeouts (`ReadTimeout`/`WriteTimeout: 30s`), listens for `SIGINT`/`SIGTERM`, and performs graceful shutdown before closing the DB pool. |
-| `internal/config` | Parses environment variables (`APP_ENV`, `APP_HOST`, `APP_PORT`, `DATABASE_URL`, `LOG_LEVEL`), applies safe defaults, validates required fields/ranges, and returns a `Config` struct with `LogValue` redaction. |
+| `cmd/server/main.go` | Application entry point: loads config (including `RISK_*` weights), initializes `slog` logger, opens `pgxpool`, wires `ingestion` and `detection` repositories and `Service` (with validated `RiskPolicy`), configures HTTP router & bounded timeouts (`ReadTimeout`/`WriteTimeout: 30s`), listens for `SIGINT`/`SIGTERM`, and performs graceful shutdown before closing the DB pool. |
+| `internal/config` | Parses environment variables (`APP_ENV`, `APP_HOST`, `APP_PORT`, `DATABASE_URL`, `LOG_LEVEL`, and `RISK_*` scoring weights in `0..100`), applies safe defaults, validates required fields/ranges, and returns an immutable `Config` struct with `LogValue` redaction. |
 | `internal/database` | Creates and configures `pgxpool.Pool`, exposes bounded `Ping(ctx)` health check, and cleanly closes the pool on shutdown. |
 | `internal/ingestion` | Day 2 ingestion domain and pipeline: `model.go`, `normalization.go`, `parser.go`, `validation.go`, `service.go`, and `repository.go` (atomic `pgx.Tx` persistence & conflict handling). |
-| `internal/detection` | Days 3–4 duplicate detection engine: `model.go` (`TransactionSnapshot`, `DuplicateKey`, `FuzzyGroupKey`, `DuplicateCandidate`, `FuzzyDuplicateCandidate`, summaries, `Alert`, limits & errors), `exact.go` (HashMap exact duplicate grouping), `levenshtein.go` (rolling-row Unicode Levenshtein DP and exact integer similarity threshold), `fuzzy.go` (financial grouping, 30-day time-window filtering, exact exclusion, length pre-filters, workload budgets, and `near_duplicate` evidence), `service.go` (exact + fuzzy orchestration, pagination validation, `slog` metrics), and `repository.go` (`LIMIT 10001` snapshot scan, shared `PersistDuplicateAlerts` with `ON CONFLICT DO NOTHING` targeting `uq_alerts_pair_type`, and `JOIN`ed `ListAlerts`). |
-| `internal/http/router.go` | Registers `/health`, `/ready`, `POST /api/v1/transactions/import`, `GET /api/v1/ingestion/batches/{id}`, `POST /api/v1/detection/exact`, `POST /api/v1/detection/fuzzy`, and `GET /api/v1/alerts` on Go's `http.ServeMux` wrapped in `RequestLogger` and `Recover` middleware. |
+| `internal/detection` | Days 3–5 duplicate & anomaly detection engine: `model.go`, `exact.go` (HashMap exact duplicate grouping), `levenshtein.go` (rolling-row Unicode Levenshtein DP and exact integer similarity threshold), `fuzzy.go` (`FuzzyGroupKey` grouping, 30-day window, workload budgets), `anomaly.go` (`VendorHistoryKey` grouping, 24h sliding-window `HIGH_PAYMENT_FREQUENCY`, 90d bounded lower-median `UNUSUAL_PAYMENT_AMOUNT`), `risk.go` (`RiskPolicy`, `Assess*`, `ClassifySeverity`, `RiskAssessment` factor breakdowns), `service.go` (exact, fuzzy, anomaly orchestration, pagination validation, `slog` metrics), and `repository.go` (`LIMIT 10001` snapshot scan, `PersistDuplicateAlerts` targeting `uq_alerts_pair_type`, `PersistAnomalyAlerts` targeting `uq_alerts_rule_single`, and `JOIN`ed `ListAlerts`). |
+| `internal/http/router.go` | Registers `/health`, `/ready`, `POST /api/v1/transactions/import`, `GET /api/v1/ingestion/batches/{id}`, `POST /api/v1/detection/exact`, `POST /api/v1/detection/fuzzy`, `POST /api/v1/detection/anomalies`, and `GET /api/v1/alerts` on Go's `http.ServeMux` wrapped in `RequestLogger` and `Recover` middleware. |
 | `internal/http/middleware` | Implements `Recover` and `RequestLogger` using `statusRecorder`. |
 | `internal/http/response` | Provides `JSON(w, status, data)` and `Error(w, status, code, message)` helpers. |
-| `internal/http/handlers` | Implements `Health`, `Ready`, `IngestionHandler`, and `DetectionHandler` (`RunExactDetection` and `RunFuzzyDetection` with `25s` timeout, and `ListAlerts` with `5s` timeout and query validation). |
+| `internal/http/handlers` | Implements `Health`, `Ready`, `IngestionHandler`, and `DetectionHandler` (`RunExactDetection`, `RunFuzzyDetection`, `RunAnomalyDetection` with `25s` timeout, and `ListAlerts` with `5s` timeout and query validation). |
 
-### Planned for Days 5–7 (Documented Only — Not Implemented Yet)
+### Planned for Day 7 (Documented Only — Not Implemented Yet)
 
 | Planned Module | Phase | Responsibility |
 |---|---|---|
-| **Anomaly Detector** | Day 5 | Rule-based anomaly checks (`rule_anomaly`). |
-| **Risk Scoring** | Day 5 | Combine detector outputs into a `0–100` `risk_score`, derive `severity` (`low`, `medium`, `high`, `critical`), and replace Day 3/Day 4 provisional baselines (`80`/`high` and `60`/`medium`). |
 | **Manual Review** | Day 7 | Validate state transitions (`pending` -> `confirmed` or `dismissed`), update alert status and `updated_at`, and block invalid transitions. |
 | **Audit Logging** | Day 7 | Insert append-only `audit_logs` records inside the same database transaction as ingestion completions or alert reviews. |
 | **Reporting** | Day 7 | Aggregate exposure totals, alert counts by severity/status, and stream downloadable CSV/JSON audit reports. |
@@ -64,8 +62,17 @@ Let $N$ = scanned transactions, $C$ = examined in-window candidate pairs, $D$ = 
 - **Candidate Storage & Final Sort:** $O(P)$ space and $O(P \log P)$ time for canonical sorting before persistence.
 - **Database I/O (Separate from In-Memory Complexity):** One bounded `LIMIT 10001` read query plus $P$ parameterized `INSERT ... ON CONFLICT ... DO NOTHING` statements inside one `READ COMMITTED` transaction (`uq_alerts_pair_type` B-tree lookups). Without grouping, windowing, pre-filters, and workload limits, unrestricted all-pairs fuzzy matching degrades to quadratic pair growth with expensive DP per pair.
 
-### C. Rule-Based Anomaly Detection (Planned: Day 5)
-Simple, deterministic, and explainable rules:
-1. **Repeated Invoice Reference Rule:** Same `vendor_id` and `normalized_invoice_reference` appearing across multiple transactions even if amounts differ slightly (catches partial double-billing or split duplicates).
-2. **Repeated Vendor Payment Window Rule:** Same `vendor_id`, `currency`, and `amount_minor` occurring multiple times within a configurable short window (e.g., 24 hours or 7 days), even with completely different invoice references.
-3. **High-Value Outlier Rule:** A transaction's `amount_minor` exceeds a configurable multiplier (e.g., $3\times$) of that vendor's historical median or average payment (when the vendor has a minimum baseline number of prior transactions, e.g., $\ge 5$), flagging potential fat-finger extra zeros (e.g., ₹2,50,000 instead of ₹25,000).
+### C. Rule-Based Anomaly Detection & Centralized Risk Scoring (Implemented: Day 5)
+1. **Vendor History Grouping (`VendorHistoryKey`):** Groups transactions in `map[VendorHistoryKey][]TransactionSnapshot` keyed on `(VendorID, Currency)`—excluding `AmountMinor` and `NormalizedInvoiceReference`—and sorts each group deterministically by `(TransactionTimestamp ASC, ID ASC)`. Only preceding items (`index < right`) form historical baselines (zero future-data leakage).
+2. **Rule 1 (`HIGH_PAYMENT_FREQUENCY`):** Uses a monotonic two-pointer sliding window (`freqLeft`, `right`) over each sorted vendor group, advancing `freqLeft` while `group[freqLeft].TransactionTimestamp < current.TransactionTimestamp - 24h`, and flagging when `right - freqLeft + 1 >= 3`.
+3. **Rule 2 (`UNUSUAL_PAYMENT_AMOUNT`):** Uses a monotonic lookback pointer (`lookbackLeft`) for the inclusive `90 * 24h` window, selects at most `K = 20` most recent preceding payments (requiring `>= 5` observations and `current.AmountMinor >= 1,000,000` paise), sorts a copy of those `<= 20` `int64` amounts, computes the **lower median** `amounts[(n-1)/2]`, and checks overflow-safely whether `current.AmountMinor / median >= 3`.
+4. **Centralized Risk Scoring (`internal/detection/risk.go`):** Evaluates `RiskPolicy` (`risk_policy_v1`) in $O(1)$ per alert across `exact_duplicate`, `near_duplicate`, `HIGH_PAYMENT_FREQUENCY`, and `UNUSUAL_PAYMENT_AMOUNT`, clamps `final_score = min(100, raw_score)`, maps `0–39: low`, `40–69: medium`, `70–89: high`, `90–100: critical`, and embeds `risk_assessment` in `detection_details`.
+
+#### Anomaly & Scoring Pipeline Complexity Analysis
+Let $N$ = scanned transactions, $A$ = generated anomaly candidates, and $K = 20$ (maximum historical observations):
+- **Vendor Grouping:** $O(N)$ average time and $O(N)$ space.
+- **Chronological Sorting:** At most $O(N \log N)$ total across vendor groups.
+- **Frequency Sliding Window:** $O(N)$ total scanning after sorting (`freqLeft` and `right` advance monotonically) with $O(1)$ window state.
+- **Unusual Amount Median Calculation:** $O(N)$ amortized lookback pointer advancement plus $O(K \log K)$ sorting on a reusable $O(K)$ slice for eligible transactions, giving at most $O(N \cdot K \log K)$ in-memory comparison/median work.
+- **Risk Scoring & Candidate Ordering:** $O(1)$ per alert for fixed factors and $O(A \log A)$ to sort candidates deterministically by `(TransactionID, RuleCode)`.
+- **Database I/O (Separate):** One bounded `LIMIT 10001` read query plus $A$ parameterized `INSERT ... ON CONFLICT ... DO NOTHING` statements in one `READ COMMITTED` transaction (`uq_alerts_rule_single` B-tree lookups).

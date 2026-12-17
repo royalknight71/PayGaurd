@@ -175,14 +175,14 @@ func TestPostgresIntegration_ExactDuplicateDetectionIdempotencyAndListing(t *tes
 		t.Fatalf("unexpected run1 summary: %+v", run1)
 	}
 
-	// Verify DB alert rows defaults (pending, risk_score=80, severity=high, rule_code IS NULL).
+	// Verify DB alert rows defaults (pending, Day 5 close-time risk_score=90, severity=critical, rule_code IS NULL).
 	var pendingCount int
 	if err := pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM alerts
 		WHERE alert_type = 'exact_duplicate'
 		  AND status = 'pending'
-		  AND risk_score = 80
-		  AND severity = 'high'
+		  AND risk_score = 90
+		  AND severity = 'critical'
 		  AND rule_code IS NULL
 	`).Scan(&pendingCount); err != nil {
 		t.Fatalf("verify alerts in DB: %v", err)
@@ -606,14 +606,13 @@ func TestPostgresIntegration_FuzzyDuplicateDetectionIdempotencyAndListing(t *tes
 		t.Fatalf("unexpected fuzzyRun1 summary: %+v", fuzzyRun1)
 	}
 
-	// Verify DB defaults on near_duplicate alerts and unchanged exact_duplicate alert.
+	// Verify DB defaults on near_duplicate alerts (70/high for 24h close-time, 60/medium for 20d) and exact_duplicate alert (90/critical).
 	var nearCount, exactCount int
 	if err := pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM alerts
 		WHERE alert_type = 'near_duplicate'
 		  AND status = 'pending'
-		  AND risk_score = 60
-		  AND severity = 'medium'
+		  AND ((risk_score = 70 AND severity = 'high') OR (risk_score = 60 AND severity = 'medium'))
 		  AND rule_code IS NULL
 	`).Scan(&nearCount); err != nil {
 		t.Fatalf("count near_duplicate alerts: %v", err)
@@ -622,8 +621,8 @@ func TestPostgresIntegration_FuzzyDuplicateDetectionIdempotencyAndListing(t *tes
 		SELECT COUNT(*) FROM alerts
 		WHERE alert_type = 'exact_duplicate'
 		  AND status = 'pending'
-		  AND risk_score = 80
-		  AND severity = 'high'
+		  AND risk_score = 90
+		  AND severity = 'critical'
 	`).Scan(&exactCount); err != nil {
 		t.Fatalf("count exact_duplicate alerts: %v", err)
 	}
@@ -999,5 +998,504 @@ func TestPostgresIntegration_FuzzyRollbackAndLimitsWithoutPartialAlerts(t *testi
 	}
 	if totalAlerts != 0 {
 		t.Fatalf("expected 0 partial alerts on fuzzy limit error, got %d", totalAlerts)
+	}
+}
+
+func TestPostgresIntegration_AnomalyDetectionIdempotencyAndScoring(t *testing.T) {
+	pool, repo, svc, ingSvc := setupDetectionIntegrationDB(t)
+	ctx := context.Background()
+
+	// Verify PersistAnomalyAlerts rejects invalid payloads before DB write.
+	if _, err := repo.PersistAnomalyAlerts(ctx, []AlertToPersist{{
+		TransactionID: 1,
+		AlertType:     AlertTypeExactDuplicate,
+		RuleCode:      RuleHighPaymentFrequency,
+	}}); err == nil {
+		t.Fatal("expected PersistAnomalyAlerts to reject exact_duplicate")
+	}
+	if _, err := repo.PersistAnomalyAlerts(ctx, []AlertToPersist{{
+		TransactionID:        1,
+		RelatedTransactionID: 2,
+		AlertType:            AlertTypeRuleAnomaly,
+		RuleCode:             RuleHighPaymentFrequency,
+	}}); err == nil {
+		t.Fatal("expected PersistAnomalyAlerts to reject non-zero related_transaction_id")
+	}
+
+	// Batch 1:
+	// - Legacy exact pair (seed pre-Day 5 style alert at 80/high to verify preservation!)
+	// - Legacy fuzzy pair (seed pre-Day 5 style alert at 60/medium to verify preservation!)
+	// - Vendor A: 3 payments in 24h -> HIGH_PAYMENT_FREQUENCY (45/medium)
+	// - Vendor B: 5 historical payments (cross-batch: first 3 in batch1, remaining 2 + spike in batch2)
+	csvBatch1 := testCSVHeader +
+		"TXN-LEG-EX1,VND-LEG-1,Legacy Exact,INV-9001,25000.00,INR,2026-12-01T09:00:00Z\n" +
+		"TXN-LEG-EX2,VND-LEG-1,Legacy Exact,inv/9001,25000.00,INR,2026-12-01T09:05:00Z\n" +
+		"TXN-LEG-FZ1,VND-LEG-2,Legacy Fuzzy,INV-1001,5000.00,INR,2026-12-01T10:00:00Z\n" +
+		"TXN-LEG-FZ2,VND-LEG-2,Legacy Fuzzy,INV-1007,5000.00,INR,2026-12-02T10:00:00Z\n" +
+		"TXN-A-1,VND-ANO-1,Surya Controls,INV-A1,5000.00,INR,2026-12-10T09:00:00Z\n" +
+		"TXN-A-2,VND-ANO-1,Surya Controls,INV-A2,7000.00,INR,2026-12-10T14:00:00Z\n" +
+		"TXN-A-3,VND-ANO-1,Surya Controls,INV-A3,9000.00,INR,2026-12-10T20:00:00Z\n" +
+		"TXN-B-1,VND-ANO-2,Pragati Logistics,INV-B1,2000.00,INR,2026-11-01T10:00:00Z\n" +
+		"TXN-B-2,VND-ANO-2,Pragati Logistics,INV-B2,2200.00,INR,2026-11-08T10:00:00Z\n" +
+		"TXN-B-3,VND-ANO-2,Pragati Logistics,INV-B3,2400.00,INR,2026-11-15T10:00:00Z\n"
+
+	if _, err := ingSvc.ImportCSV(ctx, "ano_batch1.csv", []byte(csvBatch1)); err != nil {
+		t.Fatalf("ano_batch1 import failed: %v", err)
+	}
+
+	// Seed legacy pre-Day 5 exact (score 80/high) and fuzzy (score 60/medium) alerts.
+	var legEx1, legEx2, legFz1, legFz2 int64
+	_ = pool.QueryRow(ctx, "SELECT id FROM transactions WHERE external_transaction_id = 'TXN-LEG-EX1'").Scan(&legEx1)
+	_ = pool.QueryRow(ctx, "SELECT id FROM transactions WHERE external_transaction_id = 'TXN-LEG-EX2'").Scan(&legEx2)
+	_ = pool.QueryRow(ctx, "SELECT id FROM transactions WHERE external_transaction_id = 'TXN-LEG-FZ1'").Scan(&legFz1)
+	_ = pool.QueryRow(ctx, "SELECT id FROM transactions WHERE external_transaction_id = 'TXN-LEG-FZ2'").Scan(&legFz2)
+
+	var legacyExUpdatedAt, legacyFzUpdatedAt time.Time
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO alerts (transaction_id, related_transaction_id, alert_type, risk_score, severity, reason, detection_details, status, updated_at)
+		VALUES ($1, $2, 'exact_duplicate', 80, 'high', 'Legacy Day 3 score', '{"algorithm":"hashmap_exact_match"}'::jsonb, 'pending', NOW() - INTERVAL '2 days')
+		RETURNING updated_at
+	`, legEx1, legEx2).Scan(&legacyExUpdatedAt); err != nil {
+		t.Fatalf("seed legacy exact alert: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO alerts (transaction_id, related_transaction_id, alert_type, risk_score, severity, reason, detection_details, status, updated_at)
+		VALUES ($1, $2, 'near_duplicate', 60, 'medium', 'Legacy Day 4 score', '{"algorithm":"levenshtein_fuzzy_match"}'::jsonb, 'confirmed', NOW() - INTERVAL '1 day')
+		RETURNING updated_at
+	`, legFz1, legFz2).Scan(&legacyFzUpdatedAt); err != nil {
+		t.Fatalf("seed legacy fuzzy alert: %v", err)
+	}
+
+	// Batch 2 completes Vendor B history and adds the 12,000 spike (TXN-B-6 -> UNUSUAL_PAYMENT_AMOUNT, 70/high).
+	csvBatch2 := testCSVHeader +
+		"TXN-B-4,VND-ANO-2,Pragati Logistics,INV-B4,2600.00,INR,2026-11-22T10:00:00Z\n" +
+		"TXN-B-5,VND-ANO-2,Pragati Logistics,INV-B5,2800.00,INR,2026-11-29T10:00:00Z\n" +
+		"TXN-B-6,VND-ANO-2,Pragati Logistics,INV-B6,12000.00,INR,2026-12-06T10:00:00Z\n"
+
+	if _, err := ingSvc.ImportCSV(ctx, "ano_batch2.csv", []byte(csvBatch2)); err != nil {
+		t.Fatalf("ano_batch2 import failed: %v", err)
+	}
+
+	// 1. First anomaly run creates 2 rule_anomaly alerts (cross-batch history included).
+	anoRun1, err := svc.RunAnomalyDetection(ctx)
+	if err != nil {
+		t.Fatalf("first anomaly run failed: %v", err)
+	}
+	if anoRun1.Status != DetectionStatusCompleted ||
+		anoRun1.TransactionsScanned != 13 ||
+		anoRun1.VendorGroups != 4 ||
+		anoRun1.RulesEvaluated != 2 ||
+		anoRun1.HighPaymentFrequencyCandidates != 1 ||
+		anoRun1.UnusualPaymentAmountCandidates != 1 ||
+		anoRun1.AnomalyCandidates != 2 ||
+		anoRun1.AlertsCreated != 2 ||
+		anoRun1.AlertsAlreadyExisting != 0 {
+		t.Fatalf("unexpected anoRun1 summary: %+v", anoRun1)
+	}
+
+	// Verify DB columns: SQL NULL related_transaction_id, rule_code, scores, severities, pending status, and risk_assessment JSONB.
+	var freqScore int16
+	var freqSev, freqStatus string
+	var freqRelated *int64
+	var freqDetails []byte
+	if err := pool.QueryRow(ctx, `
+		SELECT a.related_transaction_id, a.risk_score, a.severity, a.status, a.detection_details
+		FROM alerts a
+		JOIN transactions t ON t.id = a.transaction_id
+		WHERE a.alert_type = 'rule_anomaly' AND a.rule_code = $1 AND t.external_transaction_id = 'TXN-A-3'
+	`, RuleHighPaymentFrequency).Scan(&freqRelated, &freqScore, &freqSev, &freqStatus, &freqDetails); err != nil {
+		t.Fatalf("query frequency alert: %v", err)
+	}
+	if freqRelated != nil || freqScore != 45 || freqSev != SeverityMedium || freqStatus != AlertStatusPending {
+		t.Fatalf("unexpected frequency alert row: related=%v score=%d sev=%s status=%s", freqRelated, freqScore, freqSev, freqStatus)
+	}
+	var decodedFreq HighPaymentFrequencyDetails
+	if err := json.Unmarshal(freqDetails, &decodedFreq); err != nil || decodedFreq.RiskAssessment == nil || decodedFreq.RiskAssessment.FinalScore != 45 {
+		t.Fatalf("invalid frequency detection_details: %s err=%v", string(freqDetails), err)
+	}
+
+	var amtScore int16
+	var amtSev, amtStatus string
+	var amtRelated *int64
+	var amtDetails []byte
+	if err := pool.QueryRow(ctx, `
+		SELECT a.related_transaction_id, a.risk_score, a.severity, a.status, a.detection_details
+		FROM alerts a
+		JOIN transactions t ON t.id = a.transaction_id
+		WHERE a.alert_type = 'rule_anomaly' AND a.rule_code = $1 AND t.external_transaction_id = 'TXN-B-6'
+	`, RuleUnusualPaymentAmount).Scan(&amtRelated, &amtScore, &amtSev, &amtStatus, &amtDetails); err != nil {
+		t.Fatalf("query amount alert: %v", err)
+	}
+	if amtRelated != nil || amtScore != 70 || amtSev != SeverityHigh || amtStatus != AlertStatusPending {
+		t.Fatalf("unexpected amount alert row: related=%v score=%d sev=%s status=%s", amtRelated, amtScore, amtSev, amtStatus)
+	}
+	var decodedAmt UnusualPaymentAmountDetails
+	if err := json.Unmarshal(amtDetails, &decodedAmt); err != nil || decodedAmt.RiskAssessment == nil || decodedAmt.RiskAssessment.FinalScore != 70 {
+		t.Fatalf("invalid amount detection_details: %s err=%v", string(amtDetails), err)
+	}
+
+	// 2. Repeated anomaly detection is idempotent.
+	anoRun2, err := svc.RunAnomalyDetection(ctx)
+	if err != nil {
+		t.Fatalf("second anomaly run failed: %v", err)
+	}
+	if anoRun2.AlertsCreated != 0 || anoRun2.AlertsAlreadyExisting != 2 {
+		t.Fatalf("expected 0 created / 2 existing on rerun, got %+v", anoRun2)
+	}
+
+	// 3. Re-running exact & fuzzy preserves legacy Day 3/4 scores, statuses, and updated_at timestamps.
+	exRerun, err := svc.RunExactDuplicateDetection(ctx)
+	if err != nil || exRerun.AlertsCreated != 0 || exRerun.AlertsAlreadyExisting != 1 {
+		t.Fatalf("unexpected legacy exact rerun: %+v err=%v", exRerun, err)
+	}
+	fzRerun, err := svc.RunFuzzyDuplicateDetection(ctx)
+	if err != nil || fzRerun.AlertsCreated != 0 || fzRerun.AlertsAlreadyExisting != 1 {
+		t.Fatalf("unexpected legacy fuzzy rerun: %+v err=%v", fzRerun, err)
+	}
+
+	var gotLegExScore, gotLegFzScore int16
+	var gotLegExStatus, gotLegFzStatus string
+	var gotLegExUpdated, gotLegFzUpdated time.Time
+	_ = pool.QueryRow(ctx, "SELECT risk_score, status, updated_at FROM alerts WHERE transaction_id = $1 AND alert_type = 'exact_duplicate'", legEx1).Scan(&gotLegExScore, &gotLegExStatus, &gotLegExUpdated)
+	_ = pool.QueryRow(ctx, "SELECT risk_score, status, updated_at FROM alerts WHERE transaction_id = $1 AND alert_type = 'near_duplicate'", legFz1).Scan(&gotLegFzScore, &gotLegFzStatus, &gotLegFzUpdated)
+	if gotLegExScore != 80 || gotLegExStatus != AlertStatusPending || !gotLegExUpdated.Equal(legacyExUpdatedAt) ||
+		gotLegFzScore != 60 || gotLegFzStatus != AlertStatusConfirmed || !gotLegFzUpdated.Equal(legacyFzUpdatedAt) {
+		t.Fatalf("legacy alerts mutated: ex=(%d,%s,%v) fz=(%d,%s,%v)", gotLegExScore, gotLegExStatus, gotLegExUpdated, gotLegFzScore, gotLegFzStatus, gotLegFzUpdated)
+	}
+
+	// 4. Preserve confirmed and dismissed anomaly alerts on rerun.
+	var freqAlertUpdatedAt, amtAlertUpdatedAt time.Time
+	if err := pool.QueryRow(ctx, `
+		UPDATE alerts
+		SET status = 'confirmed', risk_score = 85, reason = 'Confirmed frequency burst', updated_at = updated_at - INTERVAL '3 hours'
+		WHERE alert_type = 'rule_anomaly' AND rule_code = $1
+		RETURNING updated_at
+	`, RuleHighPaymentFrequency).Scan(&freqAlertUpdatedAt); err != nil {
+		t.Fatalf("confirm frequency alert: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		UPDATE alerts
+		SET status = 'dismissed', updated_at = updated_at - INTERVAL '4 hours'
+		WHERE alert_type = 'rule_anomaly' AND rule_code = $1
+		RETURNING updated_at
+	`, RuleUnusualPaymentAmount).Scan(&amtAlertUpdatedAt); err != nil {
+		t.Fatalf("dismiss amount alert: %v", err)
+	}
+
+	anoRun3, err := svc.RunAnomalyDetection(ctx)
+	if err != nil || anoRun3.AlertsCreated != 0 || anoRun3.AlertsAlreadyExisting != 2 {
+		t.Fatalf("unexpected anoRun3: %+v err=%v", anoRun3, err)
+	}
+	var gotFStatus, gotAStatus string
+	var gotFScore int16
+	var gotFUpdated, gotAUpdated time.Time
+	_ = pool.QueryRow(ctx, "SELECT status, risk_score, updated_at FROM alerts WHERE alert_type = 'rule_anomaly' AND rule_code = $1", RuleHighPaymentFrequency).Scan(&gotFStatus, &gotFScore, &gotFUpdated)
+	_ = pool.QueryRow(ctx, "SELECT status, updated_at FROM alerts WHERE alert_type = 'rule_anomaly' AND rule_code = $1", RuleUnusualPaymentAmount).Scan(&gotAStatus, &gotAUpdated)
+	if gotFStatus != AlertStatusConfirmed || gotFScore != 85 || !gotFUpdated.Equal(freqAlertUpdatedAt) ||
+		gotAStatus != AlertStatusDismissed || !gotAUpdated.Equal(amtAlertUpdatedAt) {
+		t.Fatalf("reviewed anomaly alerts mutated")
+	}
+
+	// 5. Same transaction triggers BOTH rules (HIGH_PAYMENT_FREQUENCY + UNUSUAL_PAYMENT_AMOUNT) -> 2 distinct alerts.
+	csvBatch3 := testCSVHeader +
+		"TXN-B-7,VND-ANO-2,Pragati Logistics,INV-B7,2000.00,INR,2026-12-15T09:00:00Z\n" +
+		"TXN-B-8,VND-ANO-2,Pragati Logistics,INV-B8,2000.00,INR,2026-12-15T10:00:00Z\n" +
+		"TXN-B-9,VND-ANO-2,Pragati Logistics,INV-B9,15000.00,INR,2026-12-15T11:00:00Z\n"
+	if _, err := ingSvc.ImportCSV(ctx, "ano_batch3.csv", []byte(csvBatch3)); err != nil {
+		t.Fatalf("ano_batch3 import failed: %v", err)
+	}
+
+	anoRun4, err := svc.RunAnomalyDetection(ctx)
+	if err != nil {
+		t.Fatalf("fourth anomaly run failed: %v", err)
+	}
+	if anoRun4.AnomalyCandidates != 4 || anoRun4.AlertsCreated != 2 || anoRun4.AlertsAlreadyExisting != 2 {
+		t.Fatalf("expected 2 new dual-rule alerts on TXN-B-9 + 2 existing, got %+v", anoRun4)
+	}
+
+	var b9RuleCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM alerts a
+		JOIN transactions t ON t.id = a.transaction_id
+		WHERE t.external_transaction_id = 'TXN-B-9' AND a.alert_type = 'rule_anomaly'
+	`).Scan(&b9RuleCount); err != nil {
+		t.Fatalf("count dual-rule alerts: %v", err)
+	}
+	if b9RuleCount != 2 {
+		t.Fatalf("expected 2 distinct rule_anomaly alerts on TXN-B-9, got %d", b9RuleCount)
+	}
+
+	// 6. Verify rule_anomaly alert listing and combined alert retrieval.
+	ruleList, err := svc.ListAlerts(ctx, AlertListQuery{Limit: 20, Offset: 0, AlertType: AlertTypeRuleAnomaly})
+	if err != nil {
+		t.Fatalf("ListAlerts rule_anomaly failed: %v", err)
+	}
+	allList, err := svc.ListAlerts(ctx, AlertListQuery{Limit: 20, Offset: 0})
+	if err != nil {
+		t.Fatalf("ListAlerts combined failed: %v", err)
+	}
+	if len(ruleList.Alerts) != 4 || len(allList.Alerts) != 6 {
+		t.Fatalf("unexpected listing counts: rule_anomaly=%d combined=%d", len(ruleList.Alerts), len(allList.Alerts))
+	}
+	for _, a := range ruleList.Alerts {
+		if a.RelatedTransactionID != nil || a.RelatedExternalTransactionID != nil || a.RuleCode == nil || *a.RuleCode == "" {
+			t.Fatalf("invalid nullable/rule_code fields on rule_anomaly alert: %+v", a)
+		}
+	}
+}
+
+func TestPostgresIntegration_ConcurrentAnomalyAndMixedDetection(t *testing.T) {
+	pool, _, svc, ingSvc := setupDetectionIntegrationDB(t)
+	ctx := context.Background()
+
+	// Seed dataset producing:
+	// - 1 exact_duplicate pair (TXN-MIX-EX1, TXN-MIX-EX2)
+	// - 1 near_duplicate pair (TXN-MIX-FZ1, TXN-MIX-FZ2)
+	// - 2 rule_anomaly alerts: HIGH_PAYMENT_FREQUENCY (TXN-MIX-F3) + UNUSUAL_PAYMENT_AMOUNT (TXN-MIX-A6)
+	csvBytes := []byte(testCSVHeader +
+		"TXN-MIX-EX1,VND-MEX,Mixed Exact,INV-9001,9000.00,INR,2026-12-01T11:00:00Z\n" +
+		"TXN-MIX-EX2,VND-MEX,Mixed Exact,inv/9001,9000.00,INR,2026-12-01T11:05:00Z\n" +
+		"TXN-MIX-FZ1,VND-MFZ,Mixed Fuzzy,INV-1001,5000.00,INR,2026-12-01T10:00:00Z\n" +
+		"TXN-MIX-FZ2,VND-MFZ,Mixed Fuzzy,INV-1007,5000.00,INR,2026-12-02T10:00:00Z\n" +
+		"TXN-MIX-F1,VND-MA1,Mixed Freq,INV-MF1,1000.00,INR,2026-12-10T09:00:00Z\n" +
+		"TXN-MIX-F2,VND-MA1,Mixed Freq,INV-MF2,2000.00,INR,2026-12-10T10:00:00Z\n" +
+		"TXN-MIX-F3,VND-MA1,Mixed Freq,INV-MF3,3000.00,INR,2026-12-10T11:00:00Z\n" +
+		"TXN-MIX-A1,VND-MA2,Mixed Amt,INV-MA1,2000.00,INR,2026-11-01T10:00:00Z\n" +
+		"TXN-MIX-A2,VND-MA2,Mixed Amt,INV-MA2,2200.00,INR,2026-11-08T10:00:00Z\n" +
+		"TXN-MIX-A3,VND-MA2,Mixed Amt,INV-MA3,2400.00,INR,2026-11-15T10:00:00Z\n" +
+		"TXN-MIX-A4,VND-MA2,Mixed Amt,INV-MA4,2600.00,INR,2026-11-22T10:00:00Z\n" +
+		"TXN-MIX-A5,VND-MA2,Mixed Amt,INV-MA5,2800.00,INR,2026-11-29T10:00:00Z\n" +
+		"TXN-MIX-A6,VND-MA2,Mixed Amt,INV-MA6,12000.00,INR,2026-12-06T10:00:00Z\n")
+
+	if _, err := ingSvc.ImportCSV(ctx, "concurrent_anomaly.csv", csvBytes); err != nil {
+		t.Fatalf("seed import failed: %v", err)
+	}
+
+	// Phase 1: 8 concurrent anomaly detection workers.
+	const workers = 8
+	var wg sync.WaitGroup
+	gate := make(chan struct{})
+	summaries := make([]AnomalyDetectionSummary, workers)
+	errs := make([]error, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-gate
+			summaries[idx], errs[idx] = svc.RunAnomalyDetection(ctx)
+		}(i)
+	}
+	close(gate)
+	wg.Wait()
+
+	createdSum := 0
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("anomaly worker %d failed: %v", i, errs[i])
+		}
+		if summaries[i].AnomalyCandidates != 2 || summaries[i].AlertsCreated+summaries[i].AlertsAlreadyExisting != 2 {
+			t.Fatalf("anomaly worker %d unexpected summary: %+v", i, summaries[i])
+		}
+		createdSum += summaries[i].AlertsCreated
+	}
+	if createdSum != 2 {
+		t.Fatalf("expected sum of AlertsCreated across 8 anomaly workers to be 2, got %d", createdSum)
+	}
+
+	// Phase 2: Mixed concurrent exact + fuzzy + anomaly detection after truncating alerts.
+	if _, err := pool.Exec(ctx, "TRUNCATE TABLE alerts RESTART IDENTITY"); err != nil {
+		t.Fatalf("truncate alerts: %v", err)
+	}
+
+	var mixedWG sync.WaitGroup
+	mixedGate := make(chan struct{})
+	var mu sync.Mutex
+	exSum, fzSum, anoSum := 0, 0, 0
+	mixedErrs := make([]error, 0)
+
+	for i := 0; i < 4; i++ {
+		mixedWG.Add(3)
+		go func() {
+			defer mixedWG.Done()
+			<-mixedGate
+			s, err := svc.RunExactDuplicateDetection(ctx)
+			mu.Lock()
+			if err != nil {
+				mixedErrs = append(mixedErrs, err)
+			}
+			exSum += s.AlertsCreated
+			mu.Unlock()
+		}()
+		go func() {
+			defer mixedWG.Done()
+			<-mixedGate
+			s, err := svc.RunFuzzyDuplicateDetection(ctx)
+			mu.Lock()
+			if err != nil {
+				mixedErrs = append(mixedErrs, err)
+			}
+			fzSum += s.AlertsCreated
+			mu.Unlock()
+		}()
+		go func() {
+			defer mixedWG.Done()
+			<-mixedGate
+			s, err := svc.RunAnomalyDetection(ctx)
+			mu.Lock()
+			if err != nil {
+				mixedErrs = append(mixedErrs, err)
+			}
+			anoSum += s.AlertsCreated
+			mu.Unlock()
+		}()
+	}
+	close(mixedGate)
+	mixedWG.Wait()
+
+	if len(mixedErrs) > 0 {
+		t.Fatalf("mixed concurrent workers failed: %v", mixedErrs)
+	}
+
+	var dbExact, dbNear, dbAnomaly int
+	_ = pool.QueryRow(ctx, "SELECT COUNT(*) FROM alerts WHERE alert_type = 'exact_duplicate'").Scan(&dbExact)
+	_ = pool.QueryRow(ctx, "SELECT COUNT(*) FROM alerts WHERE alert_type = 'near_duplicate'").Scan(&dbNear)
+	_ = pool.QueryRow(ctx, "SELECT COUNT(*) FROM alerts WHERE alert_type = 'rule_anomaly'").Scan(&dbAnomaly)
+	if dbExact != 1 || exSum != 1 || dbNear != 1 || fzSum != 1 || dbAnomaly != 2 || anoSum != 2 {
+		t.Fatalf("unexpected mixed concurrency totals: db=(%d,%d,%d) sums=(%d,%d,%d)", dbExact, dbNear, dbAnomaly, exSum, fzSum, anoSum)
+	}
+}
+
+func TestPostgresIntegration_AnomalyRollbackAndLimitsWithoutPartialAlerts(t *testing.T) {
+	pool, repo, svc, ingSvc := setupDetectionIntegrationDB(t)
+	ctx := context.Background()
+
+	csvBytes := []byte(testCSVHeader +
+		"TXN-ARB-1,VND-ARB,Rollback Vendor,INV-1,1000.00,INR,2026-12-10T09:00:00Z\n" +
+		"TXN-ARB-2,VND-ARB,Rollback Vendor,INV-2,2000.00,INR,2026-12-10T10:00:00Z\n" +
+		"TXN-ARB-3,VND-ARB,Rollback Vendor,INV-3,3000.00,INR,2026-12-10T11:00:00Z\n" +
+		"TXN-ARB-4,VND-ARB,Rollback Vendor,INV-4,4000.00,INR,2026-12-10T12:00:00Z\n")
+
+	if _, err := ingSvc.ImportCSV(ctx, "anomaly_rollback.csv", csvBytes); err != nil {
+		t.Fatalf("seed import failed: %v", err)
+	}
+
+	var id3, id4 int64
+	_ = pool.QueryRow(ctx, "SELECT id FROM transactions WHERE external_transaction_id = 'TXN-ARB-3'").Scan(&id3)
+	_ = pool.QueryRow(ctx, "SELECT id FROM transactions WHERE external_transaction_id = 'TXN-ARB-4'").Scan(&id4)
+
+	now := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)
+	seedAlert, err := BuildAnomalyAlert(AnomalyCandidate{
+		RuleCode:                    RuleHighPaymentFrequency,
+		TransactionID:               id3,
+		VendorID:                    "VND-ARB",
+		Currency:                    "INR",
+		WindowHours:                 24,
+		PaymentCount:                3,
+		MinimumPaymentCount:         3,
+		WindowStart:                 now.Add(-24 * time.Hour),
+		WindowEnd:                   now,
+		EarliestQualifyingTimestamp: now.Add(-2 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("build seed anomaly alert: %v", err)
+	}
+	if _, err := repo.PersistAnomalyAlerts(ctx, []AlertToPersist{seedAlert}); err != nil {
+		t.Fatalf("persist seed anomaly alert: %v", err)
+	}
+
+	validNew, err := BuildAnomalyAlert(AnomalyCandidate{
+		RuleCode:                    RuleHighPaymentFrequency,
+		TransactionID:               id4,
+		VendorID:                    "VND-ARB",
+		Currency:                    "INR",
+		WindowHours:                 24,
+		PaymentCount:                4,
+		MinimumPaymentCount:         3,
+		WindowStart:                 now.Add(-23 * time.Hour),
+		WindowEnd:                   now.Add(time.Hour),
+		EarliestQualifyingTimestamp: now.Add(-2 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("build second anomaly alert: %v", err)
+	}
+	invalidFK := AlertToPersist{
+		TransactionID:    999999999, // Violates alerts_transaction_id_fkey.
+		AlertType:        AlertTypeRuleAnomaly,
+		RuleCode:         RuleHighPaymentFrequency,
+		RiskScore:        45,
+		Severity:         SeverityMedium,
+		Status:           AlertStatusPending,
+		Reason:           HighPaymentFrequencyAlertReason,
+		DetectionDetails: []byte(`{}`),
+	}
+
+	if _, err := repo.PersistAnomalyAlerts(ctx, []AlertToPersist{validNew, invalidFK}); err == nil {
+		t.Fatal("expected FK failure during PersistAnomalyAlerts")
+	}
+
+	var totalAlerts int
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM alerts").Scan(&totalAlerts); err != nil {
+		t.Fatalf("count alerts after rollback: %v", err)
+	}
+	if totalAlerts != 1 {
+		t.Fatalf("expected 1 pre-existing alert after rollback, got %d", totalAlerts)
+	}
+
+	// Verify transaction scan limit rejects 10,001 rows without partial alerts.
+	if err := resetIsolatedDetectionTestTables(ctx, pool); err != nil {
+		t.Fatalf("reset tables for anomaly limit test: %v", err)
+	}
+	var batchID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO ingestion_batches (original_filename, file_hash, status, total_rows, accepted_rows, rejected_rows, completed_at)
+		VALUES ('anomaly_limit.csv', $1, 'completed', $2, $2, 0, NOW())
+		RETURNING id
+	`, strings.Repeat("b", 64), MaxTransactionsPerRun+1).Scan(&batchID); err != nil {
+		t.Fatalf("insert synthetic batch: %v", err)
+	}
+	rows := make([][]any, MaxTransactionsPerRun+1)
+	for i := 0; i < MaxTransactionsPerRun+1; i++ {
+		rows[i] = []any{
+			batchID,
+			fmt.Sprintf("TXN-ALIM-%05d", i),
+			fmt.Sprintf("VND-ALIM-%05d", i),
+			"Anomaly Limit Vendor",
+			fmt.Sprintf("INV%05d", i),
+			fmt.Sprintf("INV%05d", i),
+			int64(10000),
+			"INR",
+			now,
+		}
+	}
+	if _, err := pool.CopyFrom(
+		ctx,
+		pgx.Identifier{"transactions"},
+		[]string{
+			"ingestion_batch_id",
+			"external_transaction_id",
+			"vendor_id",
+			"vendor_name",
+			"invoice_reference",
+			"normalized_invoice_reference",
+			"amount_minor",
+			"currency",
+			"transaction_timestamp",
+		},
+		pgx.CopyFromRows(rows),
+	); err != nil {
+		t.Fatalf("bulk copy transactions: %v", err)
+	}
+
+	_, err = svc.RunAnomalyDetection(ctx)
+	var limitErr *LimitError
+	if !errors.As(err, &limitErr) || limitErr.Code != ErrCodeTransactionLimitExceeded {
+		t.Fatalf("expected %s, got %v", ErrCodeTransactionLimitExceeded, err)
+	}
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM alerts").Scan(&totalAlerts); err != nil {
+		t.Fatalf("count alerts after limit error: %v", err)
+	}
+	if totalAlerts != 0 {
+		t.Fatalf("expected 0 partial alerts on anomaly limit error, got %d", totalAlerts)
 	}
 }

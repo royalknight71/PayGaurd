@@ -40,6 +40,54 @@ const (
 
 	// MaxAlertListLimit is the maximum allowed page size for GET /api/v1/alerts.
 	MaxAlertListLimit = 100
+
+	// MaxAnomalyCandidatesPerRun bounds the number of single-transaction anomaly alerts generated per run.
+	MaxAnomalyCandidatesPerRun = 10000
+
+	// AnomalyRulesEvaluated is the fixed number of supported Day 5 anomaly rules.
+	AnomalyRulesEvaluated = 2
+
+	// FrequencyWindowHours is the inclusive rolling elapsed window (in hours) for Rule 1.
+	FrequencyWindowHours = 24
+
+	// FrequencyWindow is the exact elapsed duration (24 hours) used by Rule 1.
+	FrequencyWindow = FrequencyWindowHours * time.Hour
+
+	// MinFrequencyPaymentCount is the minimum distinct payments in 24h required to trigger Rule 1.
+	MinFrequencyPaymentCount = 3
+
+	// HighFrequencyBonusCount is the 24h payment count threshold for the frequency high-count risk bonus.
+	HighFrequencyBonusCount = 5
+
+	// AmountLookbackDays is the inclusive rolling historical lookback window (in days) for Rule 2.
+	AmountLookbackDays = 90
+
+	// AmountLookbackWindow is the exact elapsed duration (90 * 24 hours) used by Rule 2.
+	AmountLookbackWindow = AmountLookbackDays * 24 * time.Hour
+
+	// MinAmountHistoryObservations is the minimum preceding in-window payments required to compute a median baseline.
+	MinAmountHistoryObservations = 5
+
+	// MaxAmountHistoryObservations caps the number of most recent preceding payments used in the median baseline.
+	MaxAmountHistoryObservations = 20
+
+	// MinUnusualAmountMinor is the minimum payment amount (1,000,000 paise = INR 10,000) eligible for Rule 2.
+	MinUnusualAmountMinor int64 = 1000000
+
+	// MinUnusualAmountMultiplier is the minimum integer quotient (current / median) required to trigger Rule 2.
+	MinUnusualAmountMultiplier int64 = 3
+
+	// HighUnusualAmountMultiplier is the integer quotient threshold for the unusual-amount high-ratio risk bonus.
+	HighUnusualAmountMultiplier int64 = 5
+
+	// ExactCloseTimeWindow is the elapsed timestamp threshold (24 hours) for the exact-duplicate close-time bonus.
+	ExactCloseTimeWindow = 24 * time.Hour
+
+	// FuzzyCloseTimeWindow is the elapsed timestamp threshold (7 days) for the near-duplicate close-time bonus.
+	FuzzyCloseTimeWindow = 7 * 24 * time.Hour
+
+	// FuzzyHighSimilarityThresholdPercent is the minimum exact similarity percentage for the fuzzy high-similarity bonus.
+	FuzzyHighSimilarityThresholdPercent = 90
 )
 
 const (
@@ -51,22 +99,37 @@ const (
 	AlertStatusConfirmed = "confirmed"
 	AlertStatusDismissed = "dismissed"
 
-	DetectionStatusCompleted = "completed"
-	ExactMatchAlgorithmName  = "hashmap_exact_match"
-	FuzzyMatchAlgorithmName  = "levenshtein_fuzzy_match"
+	DetectionStatusCompleted      = "completed"
+	ExactMatchAlgorithmName       = "hashmap_exact_match"
+	FuzzyMatchAlgorithmName       = "levenshtein_fuzzy_match"
+	AnomalyFrequencyAlgorithmName = "vendor_payment_sliding_window"
+	AnomalyAmountAlgorithmName    = "vendor_historical_median"
+	MedianPolicyLower             = "lower_median"
 
-	// ProvisionalExactDuplicateRiskScore and ProvisionalExactDuplicateSeverity are Day 3 baseline placeholders
-	// before Day 5 introduces configurable weighted risk scoring. They are not empirically calibrated fraud scores.
+	RuleHighPaymentFrequency = "HIGH_PAYMENT_FREQUENCY"
+	RuleUnusualPaymentAmount = "UNUSUAL_PAYMENT_AMOUNT"
+
+	RiskPolicyVersionV1 = "risk_policy_v1"
+
+	SeverityLow      = "low"
+	SeverityMedium   = "medium"
+	SeverityHigh     = "high"
+	SeverityCritical = "critical"
+
+	// ProvisionalExactDuplicateRiskScore and ProvisionalExactDuplicateSeverity are Day 3 baseline constants
+	// preserved for documentation and legacy comparisons. Newly generated Day 5 alerts use RiskPolicy.
 	ProvisionalExactDuplicateRiskScore int16 = 80
 	ProvisionalExactDuplicateSeverity        = "high"
 
-	// ProvisionalNearDuplicateRiskScore and ProvisionalNearDuplicateSeverity are Day 4 baseline placeholders
-	// before Day 5 introduces configurable weighted risk scoring. They are not empirically calibrated fraud scores.
+	// ProvisionalNearDuplicateRiskScore and ProvisionalNearDuplicateSeverity are Day 4 baseline constants
+	// preserved for documentation and legacy comparisons. Newly generated Day 5 alerts use RiskPolicy.
 	ProvisionalNearDuplicateRiskScore int16 = 60
 	ProvisionalNearDuplicateSeverity        = "medium"
 
-	ExactDuplicateAlertReason = "Potential duplicate payment: both transactions share the same vendor, normalized invoice reference, currency, and payment amount."
-	NearDuplicateAlertReason  = "Potential near-duplicate payment: matching vendor, currency, and amount with similar invoice references within the configured transaction time window."
+	ExactDuplicateAlertReason       = "Potential duplicate payment: both transactions share the same vendor, normalized invoice reference, currency, and payment amount."
+	NearDuplicateAlertReason        = "Potential near-duplicate payment: matching vendor, currency, and amount with similar invoice references within the configured transaction time window."
+	HighPaymentFrequencyAlertReason = "Potential payment frequency anomaly: three or more payments were recorded for the same vendor within a rolling 24-hour period."
+	UnusualPaymentAmountAlertReason = "Potential unusual payment amount: the payment exceeds the configured multiplier of the vendor's recent historical median."
 )
 
 const (
@@ -74,6 +137,7 @@ const (
 	ErrCodePairLimitExceeded             = "DETECTION_PAIR_LIMIT_EXCEEDED"
 	ErrCodeFuzzyComparisonLimitExceeded  = "FUZZY_COMPARISON_LIMIT_EXCEEDED"
 	ErrCodeFuzzyComputationLimitExceeded = "FUZZY_COMPUTATION_LIMIT_EXCEEDED"
+	ErrCodeAnomalyLimitExceeded          = "ANOMALY_CANDIDATE_LIMIT_EXCEEDED"
 	ErrCodeInvalidAlertType              = "INVALID_ALERT_TYPE"
 	ErrCodeInvalidLimit                  = "INVALID_LIMIT"
 	ErrCodeInvalidOffset                 = "INVALID_OFFSET"
@@ -130,6 +194,14 @@ func newFuzzyComputationLimitError(limit int64) *LimitError {
 	}
 }
 
+func newAnomalyLimitError(limit int) *LimitError {
+	return &LimitError{
+		HTTPStatus: http.StatusUnprocessableEntity,
+		Code:       ErrCodeAnomalyLimitExceeded,
+		Message:    fmt.Sprintf("Generated anomaly candidates exceed maximum supported limit of %d alerts per run", limit),
+	}
+}
+
 // TransactionSnapshot is the lightweight read model required by the exact duplicate detector.
 // It excludes unrelated display metadata such as vendor_name and raw invoice formatting.
 type TransactionSnapshot struct {
@@ -160,6 +232,7 @@ type DuplicateCandidate struct {
 	FirstExternalTransactionID  string
 	SecondExternalTransactionID string
 	Key                         DuplicateKey
+	TimeDifference              time.Duration
 }
 
 // ExactDetectionAnalysis captures the pure in-memory output of DetectExactDuplicates.
@@ -182,12 +255,14 @@ type DetectionSummary struct {
 
 // ExactDuplicateDetails is stored as JSONB in alerts.detection_details to explain why an alert was raised.
 type ExactDuplicateDetails struct {
-	MatchedFields              []string `json:"matched_fields"`
-	VendorID                   string   `json:"vendor_id"`
-	NormalizedInvoiceReference string   `json:"normalized_invoice_reference"`
-	Currency                   string   `json:"currency"`
-	AmountMinor                int64    `json:"amount_minor"`
-	Algorithm                  string   `json:"algorithm"`
+	MatchedFields              []string        `json:"matched_fields"`
+	VendorID                   string          `json:"vendor_id"`
+	NormalizedInvoiceReference string          `json:"normalized_invoice_reference"`
+	Currency                   string          `json:"currency"`
+	AmountMinor                int64           `json:"amount_minor"`
+	TimeDifferenceSeconds      int64           `json:"time_difference_seconds"`
+	Algorithm                  string          `json:"algorithm"`
+	RiskAssessment             *RiskAssessment `json:"risk_assessment,omitempty"`
 }
 
 // FuzzyLimits configures bounded execution thresholds for fuzzy duplicate detection.
@@ -247,26 +322,157 @@ type FuzzyDetectionSummary struct {
 
 // NearDuplicateDetails is stored as JSONB in alerts.detection_details to explain why a fuzzy alert was raised.
 type NearDuplicateDetails struct {
-	Algorithm                  string  `json:"algorithm"`
-	VendorID                   string  `json:"vendor_id"`
-	Currency                   string  `json:"currency"`
-	AmountMinor                int64   `json:"amount_minor"`
-	NormalizedInvoiceRefA      string  `json:"normalized_invoice_reference_a"`
-	NormalizedInvoiceRefB      string  `json:"normalized_invoice_reference_b"`
-	EditDistance               int     `json:"edit_distance"`
-	SimilarityPercent          float64 `json:"similarity_percent"`
-	SimilarityThresholdPercent int     `json:"similarity_threshold_percent"`
-	MaxEditDistance            int     `json:"max_edit_distance"`
-	TimeDifferenceSeconds      int64   `json:"time_difference_seconds"`
-	MaxTimeWindowDays          int     `json:"max_time_window_days"`
-	MinimumInvoiceLength       int     `json:"minimum_invoice_length"`
+	Algorithm                  string          `json:"algorithm"`
+	VendorID                   string          `json:"vendor_id"`
+	Currency                   string          `json:"currency"`
+	AmountMinor                int64           `json:"amount_minor"`
+	NormalizedInvoiceRefA      string          `json:"normalized_invoice_reference_a"`
+	NormalizedInvoiceRefB      string          `json:"normalized_invoice_reference_b"`
+	EditDistance               int             `json:"edit_distance"`
+	SimilarityPercent          float64         `json:"similarity_percent"`
+	SimilarityThresholdPercent int             `json:"similarity_threshold_percent"`
+	MaxEditDistance            int             `json:"max_edit_distance"`
+	TimeDifferenceSeconds      int64           `json:"time_difference_seconds"`
+	MaxTimeWindowDays          int             `json:"max_time_window_days"`
+	MinimumInvoiceLength       int             `json:"minimum_invoice_length"`
+	RiskAssessment             *RiskAssessment `json:"risk_assessment,omitempty"`
 }
 
-// AlertToPersist holds the normalized fields written to PostgreSQL for a newly discovered duplicate candidate.
+// VendorHistoryKey groups transactions for historical vendor anomaly detection across amounts and invoice references.
+type VendorHistoryKey struct {
+	VendorID string
+	Currency string
+}
+
+// AnomalyLimits configures bounded execution thresholds for rule-based anomaly detection.
+type AnomalyLimits struct {
+	MaxTransactions int
+	MaxCandidates   int
+}
+
+// AnomalyCandidate captures a deterministic single-transaction rule finding prior to risk scoring and persistence.
+type AnomalyCandidate struct {
+	RuleCode                    string
+	TransactionID               int64
+	ExternalTransactionID       string
+	VendorID                    string
+	Currency                    string
+	WindowHours                 int
+	PaymentCount                int
+	MinimumPaymentCount         int
+	WindowStart                 time.Time
+	WindowEnd                   time.Time
+	EarliestQualifyingTimestamp time.Time
+	CurrentAmountMinor          int64
+	HistoricalMedianMinor       int64
+	HistoricalPaymentCount      int
+	MinimumHistoricalPayments   int
+	MaximumHistoricalPayments   int
+	LookbackDays                int
+	AmountMultiplier            int64
+	DisplayAmountRatio          float64
+	MinimumAmountMultiplier     int64
+	MinimumAmountMinor          int64
+}
+
+// AnomalyDetectionAnalysis captures the pure in-memory output of DetectAnomalies.
+type AnomalyDetectionAnalysis struct {
+	TransactionsScanned            int
+	VendorGroups                   int
+	RulesEvaluated                 int
+	HighPaymentFrequencyCandidates int
+	UnusualPaymentAmountCandidates int
+	AnomalyCandidates              int
+	Candidates                     []AnomalyCandidate
+}
+
+// AnomalyDetectionSummary represents the API response returned by POST /api/v1/detection/anomalies.
+type AnomalyDetectionSummary struct {
+	Status                         string `json:"status"`
+	TransactionsScanned            int    `json:"transactions_scanned"`
+	VendorGroups                   int    `json:"vendor_groups"`
+	RulesEvaluated                 int    `json:"rules_evaluated"`
+	HighPaymentFrequencyCandidates int    `json:"high_payment_frequency_candidates"`
+	UnusualPaymentAmountCandidates int    `json:"unusual_payment_amount_candidates"`
+	AnomalyCandidates              int    `json:"anomaly_candidates"`
+	AlertsCreated                  int    `json:"alerts_created"`
+	AlertsAlreadyExisting          int    `json:"alerts_already_existing"`
+}
+
+// HighPaymentFrequencyDetails is stored as JSONB in alerts.detection_details for HIGH_PAYMENT_FREQUENCY alerts.
+type HighPaymentFrequencyDetails struct {
+	Algorithm                   string          `json:"algorithm"`
+	RuleCode                    string          `json:"rule_code"`
+	VendorID                    string          `json:"vendor_id"`
+	Currency                    string          `json:"currency"`
+	WindowHours                 int             `json:"window_hours"`
+	PaymentCount                int             `json:"payment_count"`
+	MinimumPaymentCount         int             `json:"minimum_payment_count"`
+	WindowStart                 time.Time       `json:"window_start"`
+	WindowEnd                   time.Time       `json:"window_end"`
+	EarliestQualifyingTimestamp time.Time       `json:"earliest_qualifying_timestamp"`
+	RiskAssessment              *RiskAssessment `json:"risk_assessment,omitempty"`
+}
+
+// UnusualPaymentAmountDetails is stored as JSONB in alerts.detection_details for UNUSUAL_PAYMENT_AMOUNT alerts.
+type UnusualPaymentAmountDetails struct {
+	Algorithm                 string          `json:"algorithm"`
+	RuleCode                  string          `json:"rule_code"`
+	VendorID                  string          `json:"vendor_id"`
+	Currency                  string          `json:"currency"`
+	CurrentAmountMinor        int64           `json:"current_amount_minor"`
+	HistoricalMedianMinor     int64           `json:"historical_median_minor"`
+	HistoricalPaymentCount    int             `json:"historical_payment_count"`
+	MinimumHistoricalPayments int             `json:"minimum_historical_payments"`
+	MaximumHistoricalPayments int             `json:"maximum_historical_payments"`
+	LookbackDays              int             `json:"lookback_days"`
+	AmountMultiplier          int64           `json:"amount_multiplier"`
+	DisplayAmountRatio        float64         `json:"display_amount_ratio"`
+	MinimumAmountMultiplier   int64           `json:"minimum_amount_multiplier"`
+	MinimumAmountMinor        int64           `json:"minimum_amount_minor"`
+	MedianPolicy              string          `json:"median_policy"`
+	RiskAssessment            *RiskAssessment `json:"risk_assessment,omitempty"`
+}
+
+// RiskPolicy defines immutable configured integer weights (0..100) for centralized risk scoring.
+type RiskPolicy struct {
+	PolicyVersion            string
+	ExactBase                int
+	ExactCloseTimeBonus      int
+	FuzzyBase                int
+	FuzzySingleEditBonus     int
+	FuzzyHighSimilarityBonus int
+	FuzzyCloseTimeBonus      int
+	FrequencyBase            int
+	FrequencyHighCountBonus  int
+	AmountBase               int
+	AmountHighRatioBonus     int
+}
+
+// RiskFactor explains one configured scoring factor and the points awarded for an alert.
+type RiskFactor struct {
+	Code             string `json:"code"`
+	Description      string `json:"description"`
+	ConfiguredWeight int    `json:"configured_weight"`
+	AwardedPoints    int    `json:"awarded_points"`
+}
+
+// RiskAssessment captures the complete explainable risk score calculation for an alert.
+type RiskAssessment struct {
+	PolicyVersion string       `json:"policy_version"`
+	Factors       []RiskFactor `json:"factors"`
+	RawScore      int          `json:"raw_score"`
+	FinalScore    int16        `json:"final_score"`
+	Clamped       bool         `json:"clamped"`
+	Severity      string       `json:"severity"`
+}
+
+// AlertToPersist holds the normalized fields written to PostgreSQL for a newly discovered duplicate or anomaly alert.
 type AlertToPersist struct {
 	TransactionID        int64
 	RelatedTransactionID int64
 	AlertType            string
+	RuleCode             string
 	RiskScore            int16
 	Severity             string
 	Status               string

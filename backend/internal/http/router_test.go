@@ -37,11 +37,12 @@ func (m mockIngestionService) GetBatch(_ context.Context, _ int64) (ingestion.In
 }
 
 type mockDetectionService struct {
-	summary      detection.DetectionSummary
-	fuzzySummary detection.FuzzyDetectionSummary
-	runErr       error
-	alerts       detection.AlertListResult
-	listErr      error
+	summary        detection.DetectionSummary
+	fuzzySummary   detection.FuzzyDetectionSummary
+	anomalySummary detection.AnomalyDetectionSummary
+	runErr         error
+	alerts         detection.AlertListResult
+	listErr        error
 }
 
 func (m mockDetectionService) RunExactDuplicateDetection(_ context.Context) (detection.DetectionSummary, error) {
@@ -50,6 +51,10 @@ func (m mockDetectionService) RunExactDuplicateDetection(_ context.Context) (det
 
 func (m mockDetectionService) RunFuzzyDuplicateDetection(_ context.Context) (detection.FuzzyDetectionSummary, error) {
 	return m.fuzzySummary, m.runErr
+}
+
+func (m mockDetectionService) RunAnomalyDetection(_ context.Context) (detection.AnomalyDetectionSummary, error) {
+	return m.anomalySummary, m.runErr
 }
 
 func (m mockDetectionService) ListAlerts(_ context.Context, _ detection.AlertListQuery) (detection.AlertListResult, error) {
@@ -103,11 +108,12 @@ func TestNewRouter_HealthAndReadyRoutes(t *testing.T) {
 		}
 	})
 
-	t.Run("detection exact, fuzzy, and alerts routes are wired", func(t *testing.T) {
+	t.Run("detection exact, fuzzy, anomalies, and alerts routes are wired", func(t *testing.T) {
 		router := NewRouter(logger, mockPinger{}, nil, mockDetectionService{
-			summary:      detection.DetectionSummary{Status: detection.DetectionStatusCompleted},
-			fuzzySummary: detection.FuzzyDetectionSummary{Status: detection.DetectionStatusCompleted},
-			alerts:       detection.AlertListResult{Alerts: []detection.Alert{}, Limit: 20, Offset: 0},
+			summary:        detection.DetectionSummary{Status: detection.DetectionStatusCompleted},
+			fuzzySummary:   detection.FuzzyDetectionSummary{Status: detection.DetectionStatusCompleted},
+			anomalySummary: detection.AnomalyDetectionSummary{Status: detection.DetectionStatusCompleted, RulesEvaluated: 2},
+			alerts:         detection.AlertListResult{Alerts: []detection.Alert{}, Limit: 20, Offset: 0},
 		})
 
 		reqRun := httptest.NewRequest(http.MethodPost, "/api/v1/detection/exact", nil)
@@ -122,6 +128,13 @@ func TestNewRouter_HealthAndReadyRoutes(t *testing.T) {
 		router.ServeHTTP(recFuzzy, reqFuzzy)
 		if recFuzzy.Code != http.StatusOK {
 			t.Fatalf("POST /api/v1/detection/fuzzy: expected 200, got %d", recFuzzy.Code)
+		}
+
+		reqAnomalies := httptest.NewRequest(http.MethodPost, "/api/v1/detection/anomalies", nil)
+		recAnomalies := httptest.NewRecorder()
+		router.ServeHTTP(recAnomalies, reqAnomalies)
+		if recAnomalies.Code != http.StatusOK {
+			t.Fatalf("POST /api/v1/detection/anomalies: expected 200, got %d", recAnomalies.Code)
 		}
 
 		reqList := httptest.NewRequest(http.MethodGet, "/api/v1/alerts", nil)
