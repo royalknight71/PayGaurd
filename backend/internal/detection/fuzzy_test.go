@@ -486,8 +486,8 @@ func TestBuildNearDuplicateAlert(t *testing.T) {
 	if alert.AlertType != AlertTypeNearDuplicate || alert.Status != AlertStatusPending {
 		t.Fatalf("unexpected alert metadata: %+v", alert)
 	}
-	if alert.RiskScore != ProvisionalNearDuplicateRiskScore || alert.Severity != ProvisionalNearDuplicateSeverity {
-		t.Fatalf("unexpected risk score/severity: %+v", alert)
+	if alert.RiskScore != 70 || alert.Severity != SeverityHigh {
+		t.Fatalf("expected 70/high from centralized policy, got %+v", alert)
 	}
 
 	var details NearDuplicateDetails
@@ -503,7 +503,9 @@ func TestBuildNearDuplicateAlert(t *testing.T) {
 		details.MaxEditDistance != 2 ||
 		details.TimeDifferenceSeconds != 86400 ||
 		details.MaxTimeWindowDays != 30 ||
-		details.MinimumInvoiceLength != 5 {
+		details.MinimumInvoiceLength != 5 ||
+		details.RiskAssessment == nil ||
+		details.RiskAssessment.FinalScore != 70 {
 		t.Fatalf("unexpected near_duplicate details: %+v", details)
 	}
 }

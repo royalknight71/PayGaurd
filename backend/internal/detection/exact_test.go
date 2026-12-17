@@ -334,39 +334,65 @@ func TestCountGroupPairs(t *testing.T) {
 }
 
 func TestBuildExactDuplicateAlert(t *testing.T) {
-	alert, err := BuildExactDuplicateAlert(DuplicateCandidate{
-		FirstTransactionID:          15,
-		SecondTransactionID:         8,
-		FirstExternalTransactionID:  "TXN-DUP-002",
-		SecondExternalTransactionID: "TXN-DUP-001",
-		Key: DuplicateKey{
-			VendorID:                   "VND-301",
-			NormalizedInvoiceReference: "INV8801",
-			Currency:                   "INR",
-			AmountMinor:                2500000,
-		},
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if alert.TransactionID != 8 || alert.RelatedTransactionID != 15 {
-		t.Fatalf("expected canonical IDs (8, 15), got (%d, %d)", alert.TransactionID, alert.RelatedTransactionID)
-	}
-	if alert.AlertType != AlertTypeExactDuplicate || alert.Status != AlertStatusPending {
-		t.Fatalf("unexpected alert metadata: %+v", alert)
-	}
-	if alert.RiskScore != ProvisionalExactDuplicateRiskScore || alert.Severity != ProvisionalExactDuplicateSeverity {
-		t.Fatalf("unexpected risk score/severity: %+v", alert)
-	}
+	t.Run("within 24h scores 90 critical with risk_assessment", func(t *testing.T) {
+		alert, err := BuildExactDuplicateAlert(DuplicateCandidate{
+			FirstTransactionID:          15,
+			SecondTransactionID:         8,
+			FirstExternalTransactionID:  "TXN-DUP-002",
+			SecondExternalTransactionID: "TXN-DUP-001",
+			Key: DuplicateKey{
+				VendorID:                   "VND-301",
+				NormalizedInvoiceReference: "INV8801",
+				Currency:                   "INR",
+				AmountMinor:                2500000,
+			},
+			TimeDifference: 5 * time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if alert.TransactionID != 8 || alert.RelatedTransactionID != 15 {
+			t.Fatalf("expected canonical IDs (8, 15), got (%d, %d)", alert.TransactionID, alert.RelatedTransactionID)
+		}
+		if alert.AlertType != AlertTypeExactDuplicate || alert.Status != AlertStatusPending {
+			t.Fatalf("unexpected alert metadata: %+v", alert)
+		}
+		if alert.RiskScore != 90 || alert.Severity != SeverityCritical {
+			t.Fatalf("expected 90/critical, got %+v", alert)
+		}
 
-	var details ExactDuplicateDetails
-	if err := json.Unmarshal(alert.DetectionDetails, &details); err != nil {
-		t.Fatalf("invalid detection_details json: %v", err)
-	}
-	if details.Algorithm != ExactMatchAlgorithmName || details.VendorID != "VND-301" || details.AmountMinor != 2500000 {
-		t.Fatalf("unexpected details: %+v", details)
-	}
-	if len(details.MatchedFields) != 4 {
-		t.Fatalf("expected 4 matched_fields, got %v", details.MatchedFields)
-	}
+		var details ExactDuplicateDetails
+		if err := json.Unmarshal(alert.DetectionDetails, &details); err != nil {
+			t.Fatalf("invalid detection_details json: %v", err)
+		}
+		if details.Algorithm != ExactMatchAlgorithmName || details.VendorID != "VND-301" || details.AmountMinor != 2500000 || details.TimeDifferenceSeconds != 300 {
+			t.Fatalf("unexpected details: %+v", details)
+		}
+		if details.RiskAssessment == nil || details.RiskAssessment.PolicyVersion != RiskPolicyVersionV1 || details.RiskAssessment.FinalScore != 90 {
+			t.Fatalf("expected risk_assessment in details, got %+v", details.RiskAssessment)
+		}
+		if len(details.MatchedFields) != 4 {
+			t.Fatalf("expected 4 matched_fields, got %v", details.MatchedFields)
+		}
+	})
+
+	t.Run("beyond 24h scores 80 high", func(t *testing.T) {
+		alert, err := BuildExactDuplicateAlert(DuplicateCandidate{
+			FirstTransactionID:  8,
+			SecondTransactionID: 15,
+			Key: DuplicateKey{
+				VendorID:                   "VND-301",
+				NormalizedInvoiceReference: "INV8801",
+				Currency:                   "INR",
+				AmountMinor:                2500000,
+			},
+			TimeDifference: 48 * time.Hour,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if alert.RiskScore != 80 || alert.Severity != SeverityHigh {
+			t.Fatalf("expected 80/high, got %+v", alert)
+		}
+	})
 }

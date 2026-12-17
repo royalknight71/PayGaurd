@@ -246,8 +246,14 @@ func DetectFuzzyDuplicatesWithLimits(ctx context.Context, transactions []Transac
 }
 
 // BuildNearDuplicateAlert constructs an explainable pending near_duplicate alert payload
-// with canonical ID ordering and aligned invoice evidence.
+// using the default Day 5 risk scoring policy.
 func BuildNearDuplicateAlert(candidate FuzzyDuplicateCandidate) (AlertToPersist, error) {
+	return BuildNearDuplicateAlertWithPolicy(candidate, DefaultRiskPolicy())
+}
+
+// BuildNearDuplicateAlertWithPolicy constructs an explainable pending near_duplicate alert payload
+// with canonical ID ordering, aligned invoice evidence, and centralized risk scoring.
+func BuildNearDuplicateAlertWithPolicy(candidate FuzzyDuplicateCandidate, policy RiskPolicy) (AlertToPersist, error) {
 	firstID := candidate.FirstTransactionID
 	secondID := candidate.SecondTransactionID
 	invoiceA := candidate.FirstNormalizedInvoiceRef
@@ -261,9 +267,15 @@ func BuildNearDuplicateAlert(candidate FuzzyDuplicateCandidate) (AlertToPersist,
 		return AlertToPersist{}, ErrInvalidTransactionID
 	}
 
-	timeDiff := candidate.TimeDifference
-	if timeDiff < 0 {
-		timeDiff = -timeDiff
+	normalized := candidate
+	normalized.FirstTransactionID = firstID
+	normalized.SecondTransactionID = secondID
+	normalized.FirstNormalizedInvoiceRef = invoiceA
+	normalized.SecondNormalizedInvoiceRef = invoiceB
+
+	assessment, err := AssessNearDuplicate(policy, normalized)
+	if err != nil {
+		return AlertToPersist{}, err
 	}
 
 	details := NearDuplicateDetails{
@@ -277,9 +289,10 @@ func BuildNearDuplicateAlert(candidate FuzzyDuplicateCandidate) (AlertToPersist,
 		SimilarityPercent:          candidate.SimilarityPercent,
 		SimilarityThresholdPercent: MinFuzzySimilarityPercent,
 		MaxEditDistance:            MaxFuzzyEditDistance,
-		TimeDifferenceSeconds:      int64(timeDiff / time.Second),
+		TimeDifferenceSeconds:      int64(normalized.TimeDifference / time.Second),
 		MaxTimeWindowDays:          MaxFuzzyTimeWindowDays,
 		MinimumInvoiceLength:       MinFuzzyInvoiceLength,
+		RiskAssessment:             &assessment,
 	}
 	detailsJSON, err := json.Marshal(details)
 	if err != nil {
@@ -290,8 +303,8 @@ func BuildNearDuplicateAlert(candidate FuzzyDuplicateCandidate) (AlertToPersist,
 		TransactionID:        firstID,
 		RelatedTransactionID: secondID,
 		AlertType:            AlertTypeNearDuplicate,
-		RiskScore:            ProvisionalNearDuplicateRiskScore,
-		Severity:             ProvisionalNearDuplicateSeverity,
+		RiskScore:            assessment.FinalScore,
+		Severity:             assessment.Severity,
 		Status:               AlertStatusPending,
 		Reason:               NearDuplicateAlertReason,
 		DetectionDetails:     detailsJSON,

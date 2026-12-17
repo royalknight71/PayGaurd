@@ -16,9 +16,10 @@ import (
 )
 
 type fakeDetectionService struct {
-	runFn      func(ctx context.Context) (detection.DetectionSummary, error)
-	runFuzzyFn func(ctx context.Context) (detection.FuzzyDetectionSummary, error)
-	listFn     func(ctx context.Context, query detection.AlertListQuery) (detection.AlertListResult, error)
+	runFn        func(ctx context.Context) (detection.DetectionSummary, error)
+	runFuzzyFn   func(ctx context.Context) (detection.FuzzyDetectionSummary, error)
+	runAnomalyFn func(ctx context.Context) (detection.AnomalyDetectionSummary, error)
+	listFn       func(ctx context.Context, query detection.AlertListQuery) (detection.AlertListResult, error)
 }
 
 func (f *fakeDetectionService) RunExactDuplicateDetection(ctx context.Context) (detection.DetectionSummary, error) {
@@ -30,6 +31,13 @@ func (f *fakeDetectionService) RunFuzzyDuplicateDetection(ctx context.Context) (
 		return detection.FuzzyDetectionSummary{}, nil
 	}
 	return f.runFuzzyFn(ctx)
+}
+
+func (f *fakeDetectionService) RunAnomalyDetection(ctx context.Context) (detection.AnomalyDetectionSummary, error) {
+	if f.runAnomalyFn == nil {
+		return detection.AnomalyDetectionSummary{}, nil
+	}
+	return f.runAnomalyFn(ctx)
 }
 
 func (f *fakeDetectionService) ListAlerts(ctx context.Context, query detection.AlertListQuery) (detection.AlertListResult, error) {
@@ -471,6 +479,157 @@ func TestDetectionHandler_RunFuzzyDetection(t *testing.T) {
 
 		if rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("expected 503, got %d", rec.Code)
+		}
+	})
+}
+
+func TestDetectionHandler_RunAnomalyDetection(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("success returns 200 with anomaly detection summary", func(t *testing.T) {
+		svc := &fakeDetectionService{
+			runAnomalyFn: func(ctx context.Context) (detection.AnomalyDetectionSummary, error) {
+				if _, ok := ctx.Deadline(); !ok {
+					t.Error("expected bounded context deadline")
+				}
+				return detection.AnomalyDetectionSummary{
+					Status:                         detection.DetectionStatusCompleted,
+					TransactionsScanned:            35,
+					VendorGroups:                   20,
+					RulesEvaluated:                 2,
+					HighPaymentFrequencyCandidates: 1,
+					UnusualPaymentAmountCandidates: 1,
+					AnomalyCandidates:              2,
+					AlertsCreated:                  2,
+					AlertsAlreadyExisting:          0,
+				}, nil
+			},
+		}
+
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/detection/anomalies", nil)
+		rec := httptest.NewRecorder()
+		h.RunAnomalyDetection(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		var got detection.AnomalyDetectionSummary
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("invalid json: %v", err)
+		}
+		if got.TransactionsScanned != 35 || got.AnomalyCandidates != 2 || got.AlertsCreated != 2 || got.RulesEvaluated != 2 {
+			t.Fatalf("unexpected anomaly summary: %+v", got)
+		}
+	})
+
+	t.Run("zero-result anomaly detection returns 200", func(t *testing.T) {
+		svc := &fakeDetectionService{
+			runAnomalyFn: func(_ context.Context) (detection.AnomalyDetectionSummary, error) {
+				return detection.AnomalyDetectionSummary{Status: detection.DetectionStatusCompleted, RulesEvaluated: 2}, nil
+			},
+		}
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/detection/anomalies", nil)
+		rec := httptest.NewRecorder()
+		h.RunAnomalyDetection(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+	})
+
+	t.Run("anomaly limit errors map to 422", func(t *testing.T) {
+		for _, code := range []string{detection.ErrCodeTransactionLimitExceeded, detection.ErrCodeAnomalyLimitExceeded} {
+			svc := &fakeDetectionService{
+				runAnomalyFn: func(_ context.Context) (detection.AnomalyDetectionSummary, error) {
+					return detection.AnomalyDetectionSummary{}, &detection.LimitError{
+						HTTPStatus: http.StatusUnprocessableEntity,
+						Code:       code,
+						Message:    "workload limit exceeded",
+					}
+				},
+			}
+			h := NewDetectionHandler(svc, logger)
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/detection/anomalies", nil)
+			rec := httptest.NewRecorder()
+			h.RunAnomalyDetection(rec, req)
+
+			if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), code) {
+				t.Fatalf("expected 422 with code %s, got %d (%s)", code, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("unexpected error returns sanitized 500 and nil service returns 503", func(t *testing.T) {
+		svc := &fakeDetectionService{
+			runAnomalyFn: func(_ context.Context) (detection.AnomalyDetectionSummary, error) {
+				return detection.AnomalyDetectionSummary{}, errors.New("ERROR: permission denied (SQLSTATE 42501)")
+			},
+		}
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/detection/anomalies", nil)
+		rec := httptest.NewRecorder()
+		h.RunAnomalyDetection(rec, req)
+
+		if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "SQLSTATE") {
+			t.Fatalf("expected sanitized 500, got %d (%s)", rec.Code, rec.Body.String())
+		}
+
+		hNil := NewDetectionHandler(nil, logger)
+		reqNil := httptest.NewRequest(http.MethodPost, "/api/v1/detection/anomalies", nil)
+		recNil := httptest.NewRecorder()
+		hNil.RunAnomalyDetection(recNil, reqNil)
+		if recNil.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503, got %d", recNil.Code)
+		}
+	})
+
+	t.Run("rule_anomaly alert listing omits nil related transaction fields", func(t *testing.T) {
+		ruleCode := detection.RuleHighPaymentFrequency
+		now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+		svc := &fakeDetectionService{
+			listFn: func(_ context.Context, q detection.AlertListQuery) (detection.AlertListResult, error) {
+				if q.AlertType != detection.AlertTypeRuleAnomaly {
+					t.Fatalf("expected alert_type=rule_anomaly, got %q", q.AlertType)
+				}
+				return detection.AlertListResult{
+					Alerts: []detection.Alert{
+						{
+							ID:                    7,
+							AlertType:             detection.AlertTypeRuleAnomaly,
+							TransactionID:         26,
+							RelatedTransactionID:  nil,
+							ExternalTransactionID: "TXN-ANO-003",
+							RuleCode:              &ruleCode,
+							RiskScore:             45,
+							Severity:              detection.SeverityMedium,
+							Status:                detection.AlertStatusPending,
+							Reason:                detection.HighPaymentFrequencyAlertReason,
+							DetectionDetails:      json.RawMessage(`{"rule_code":"HIGH_PAYMENT_FREQUENCY"}`),
+							CreatedAt:             now,
+							UpdatedAt:             now,
+						},
+					},
+					Limit:  q.Limit,
+					Offset: q.Offset,
+				}, nil
+			},
+		}
+
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/alerts?alert_type=rule_anomaly", nil)
+		rec := httptest.NewRecorder()
+		h.ListAlerts(rec, req)
+
+		body := rec.Body.String()
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, body)
+		}
+		if !strings.Contains(body, `"HIGH_PAYMENT_FREQUENCY"`) ||
+			strings.Contains(body, `"related_transaction_id"`) ||
+			strings.Contains(body, `"related_external_transaction_id"`) {
+			t.Fatalf("unexpected nullable serialization in rule_anomaly response: %s", body)
 		}
 	})
 }

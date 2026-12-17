@@ -16,7 +16,32 @@ const (
 	defaultHost     = "127.0.0.1"
 	defaultPort     = 8080
 	defaultLogLevel = "info"
+
+	defaultRiskExactBase               = 80
+	defaultRiskExactCloseTimeBonus     = 10
+	defaultRiskFuzzyBase               = 50
+	defaultRiskFuzzySingleEditBonus    = 10
+	defaultRiskFuzzyHighSimBonus       = 10
+	defaultRiskFuzzyCloseTimeBonus     = 10
+	defaultRiskFrequencyBase           = 45
+	defaultRiskFrequencyHighCountBonus = 15
+	defaultRiskAmountBase              = 55
+	defaultRiskAmountHighRatioBonus    = 15
 )
+
+// RiskScoringConfig holds validated integer weights (0..100) for centralized alert risk scoring.
+type RiskScoringConfig struct {
+	ExactBase                int
+	ExactCloseTimeBonus      int
+	FuzzyBase                int
+	FuzzySingleEditBonus     int
+	FuzzyHighSimilarityBonus int
+	FuzzyCloseTimeBonus      int
+	FrequencyBase            int
+	FrequencyHighCountBonus  int
+	AmountBase               int
+	AmountHighRatioBonus     int
+}
 
 // Config holds validated runtime configuration for the PayGuard backend.
 type Config struct {
@@ -25,6 +50,7 @@ type Config struct {
 	Port        int
 	DatabaseURL string
 	LogLevel    slog.Level
+	RiskScoring RiskScoringConfig
 }
 
 // Addr returns the TCP listen address in "<host>:<port>" format.
@@ -93,6 +119,19 @@ func LoadFromLookup(lookup func(string) string) (Config, error) {
 		errs = append(errs, err)
 	}
 
+	riskCfg := RiskScoringConfig{
+		ExactBase:                parseRiskWeight(lookup, "RISK_EXACT_BASE", defaultRiskExactBase, &errs),
+		ExactCloseTimeBonus:      parseRiskWeight(lookup, "RISK_EXACT_CLOSE_TIME_BONUS", defaultRiskExactCloseTimeBonus, &errs),
+		FuzzyBase:                parseRiskWeight(lookup, "RISK_FUZZY_BASE", defaultRiskFuzzyBase, &errs),
+		FuzzySingleEditBonus:     parseRiskWeight(lookup, "RISK_FUZZY_SINGLE_EDIT_BONUS", defaultRiskFuzzySingleEditBonus, &errs),
+		FuzzyHighSimilarityBonus: parseRiskWeight(lookup, "RISK_FUZZY_HIGH_SIMILARITY_BONUS", defaultRiskFuzzyHighSimBonus, &errs),
+		FuzzyCloseTimeBonus:      parseRiskWeight(lookup, "RISK_FUZZY_CLOSE_TIME_BONUS", defaultRiskFuzzyCloseTimeBonus, &errs),
+		FrequencyBase:            parseRiskWeight(lookup, "RISK_FREQUENCY_BASE", defaultRiskFrequencyBase, &errs),
+		FrequencyHighCountBonus:  parseRiskWeight(lookup, "RISK_FREQUENCY_HIGH_COUNT_BONUS", defaultRiskFrequencyHighCountBonus, &errs),
+		AmountBase:               parseRiskWeight(lookup, "RISK_AMOUNT_BASE", defaultRiskAmountBase, &errs),
+		AmountHighRatioBonus:     parseRiskWeight(lookup, "RISK_AMOUNT_HIGH_RATIO_BONUS", defaultRiskAmountHighRatioBonus, &errs),
+	}
+
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
 	}
@@ -103,7 +142,21 @@ func LoadFromLookup(lookup func(string) string) (Config, error) {
 		Port:        port,
 		DatabaseURL: dbURL,
 		LogLevel:    logLevel,
+		RiskScoring: riskCfg,
 	}, nil
+}
+
+func parseRiskWeight(lookup func(string) string, envKey string, defaultVal int, errs *[]error) int {
+	raw := strings.TrimSpace(lookup(envKey))
+	if raw == "" {
+		return defaultVal
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed < 0 || parsed > 100 {
+		*errs = append(*errs, fmt.Errorf("%s must be an integer between 0 and 100 (got %q)", envKey, raw))
+		return 0
+	}
+	return parsed
 }
 
 func validateHost(host string) error {

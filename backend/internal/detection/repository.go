@@ -96,16 +96,6 @@ func (r *PostgresRepository) PersistDuplicateAlerts(ctx context.Context, alerts 
 		}
 	}
 
-	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		return PersistAlertsOutcome{}, fmt.Errorf("begin detection persistence transaction: %w", err)
-	}
-	defer func() {
-		rollbackCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = tx.Rollback(rollbackCtx)
-	}()
-
 	const insertQuery = `
 		INSERT INTO alerts (
 			transaction_id,
@@ -129,21 +119,9 @@ func (r *PostgresRepository) PersistDuplicateAlerts(ctx context.Context, alerts 
 		RETURNING id
 	`
 
-	created := 0
-	alreadyExisting := 0
-
-	for _, alert := range alerts {
-		status := alert.Status
-		if status == "" {
-			status = AlertStatusPending
-		}
-		details := alert.DetectionDetails
-		if len(details) == 0 {
-			details = []byte("{}")
-		}
-
+	return r.persistAlertsInTx(ctx, alerts, func(ctx context.Context, tx pgx.Tx, alert AlertToPersist, status, details string) error {
 		var insertedID int64
-		err := tx.QueryRow(
+		return tx.QueryRow(
 			ctx,
 			insertQuery,
 			alert.TransactionID,
@@ -152,10 +130,100 @@ func (r *PostgresRepository) PersistDuplicateAlerts(ctx context.Context, alerts 
 			alert.RiskScore,
 			alert.Severity,
 			alert.Reason,
-			string(details),
+			details,
 			status,
 		).Scan(&insertedID)
+	})
+}
 
+// PersistAnomalyAlerts inserts single-transaction rule_anomaly alerts atomically inside a single
+// READ COMMITTED transaction. Rule-level uniqueness per transaction is enforced by PostgreSQL's
+// partial unique index uq_alerts_rule_single via ON CONFLICT DO NOTHING, preserving existing alert states.
+func (r *PostgresRepository) PersistAnomalyAlerts(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error) {
+	if len(alerts) == 0 {
+		return PersistAlertsOutcome{}, nil
+	}
+
+	for _, alert := range alerts {
+		if alert.AlertType != AlertTypeRuleAnomaly {
+			return PersistAlertsOutcome{}, fmt.Errorf("unsupported anomaly alert type %q for uq_alerts_rule_single persistence", alert.AlertType)
+		}
+		if alert.TransactionID <= 0 {
+			return PersistAlertsOutcome{}, ErrInvalidTransactionID
+		}
+		if alert.RelatedTransactionID != 0 {
+			return PersistAlertsOutcome{}, fmt.Errorf("single-transaction anomaly alert must not specify related_transaction_id (got %d)", alert.RelatedTransactionID)
+		}
+		if alert.RuleCode != RuleHighPaymentFrequency && alert.RuleCode != RuleUnusualPaymentAmount {
+			return PersistAlertsOutcome{}, fmt.Errorf("unsupported anomaly rule_code %q", alert.RuleCode)
+		}
+	}
+
+	const insertQuery = `
+		INSERT INTO alerts (
+			transaction_id,
+			related_transaction_id,
+			alert_type,
+			rule_code,
+			risk_score,
+			severity,
+			reason,
+			detection_details,
+			status
+		)
+		VALUES ($1, NULL, 'rule_anomaly', $2, $3, $4, $5, $6::jsonb, $7)
+		ON CONFLICT (transaction_id, rule_code)
+		WHERE alert_type = 'rule_anomaly'
+		  AND related_transaction_id IS NULL
+		DO NOTHING
+		RETURNING id
+	`
+
+	return r.persistAlertsInTx(ctx, alerts, func(ctx context.Context, tx pgx.Tx, alert AlertToPersist, status, details string) error {
+		var insertedID int64
+		return tx.QueryRow(
+			ctx,
+			insertQuery,
+			alert.TransactionID,
+			alert.RuleCode,
+			alert.RiskScore,
+			alert.Severity,
+			alert.Reason,
+			details,
+			status,
+		).Scan(&insertedID)
+	})
+}
+
+func (r *PostgresRepository) persistAlertsInTx(
+	ctx context.Context,
+	alerts []AlertToPersist,
+	insertFn func(ctx context.Context, tx pgx.Tx, alert AlertToPersist, status, details string) error,
+) (PersistAlertsOutcome, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return PersistAlertsOutcome{}, fmt.Errorf("begin detection persistence transaction: %w", err)
+	}
+	defer func() {
+		rollbackCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = tx.Rollback(rollbackCtx)
+	}()
+
+	created := 0
+	alreadyExisting := 0
+
+	for _, alert := range alerts {
+		status := alert.Status
+		if status == "" {
+			status = AlertStatusPending
+		}
+		details := string(alert.DetectionDetails)
+		if details == "" {
+			details = "{}"
+		}
+
+		err := insertFn(ctx, tx, alert, status, details)
 		if err == nil {
 			created++
 			continue
@@ -164,7 +232,8 @@ func (r *PostgresRepository) PersistDuplicateAlerts(ctx context.Context, alerts 
 			alreadyExisting++
 			continue
 		}
-		return PersistAlertsOutcome{}, fmt.Errorf("insert %s alert (%d, %d): %w", alert.AlertType, alert.TransactionID, alert.RelatedTransactionID, err)
+		return PersistAlertsOutcome{}, fmt.Errorf("insert %s alert (txn=%d, related=%d, rule=%q): %w",
+			alert.AlertType, alert.TransactionID, alert.RelatedTransactionID, alert.RuleCode, err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {

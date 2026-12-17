@@ -22,6 +22,7 @@ const (
 type DetectionService interface {
 	RunExactDuplicateDetection(ctx context.Context) (detection.DetectionSummary, error)
 	RunFuzzyDuplicateDetection(ctx context.Context) (detection.FuzzyDetectionSummary, error)
+	RunAnomalyDetection(ctx context.Context) (detection.AnomalyDetectionSummary, error)
 	ListAlerts(ctx context.Context, query detection.AlertListQuery) (detection.AlertListResult, error)
 }
 
@@ -74,6 +75,25 @@ func (h *DetectionHandler) RunFuzzyDetection(w http.ResponseWriter, r *http.Requ
 	summary, err := h.service.RunFuzzyDuplicateDetection(ctx)
 	if err != nil {
 		h.writeDetectionError(w, r, err, "fuzzy duplicate detection")
+		return
+	}
+
+	response.JSON(w, http.StatusOK, summary)
+}
+
+// RunAnomalyDetection handles POST /api/v1/detection/anomalies.
+func (h *DetectionHandler) RunAnomalyDetection(w http.ResponseWriter, r *http.Request) {
+	if h.service == nil {
+		response.Error(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Detection service is unavailable")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), defaultDetectionTimeout)
+	defer cancel()
+
+	summary, err := h.service.RunAnomalyDetection(ctx)
+	if err != nil {
+		h.writeDetectionError(w, r, err, "rule-based anomaly detection")
 		return
 	}
 

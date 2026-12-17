@@ -58,7 +58,31 @@ func run() error {
 	ingestionService := ingestion.NewService(ingestionRepo, logger)
 
 	detectionRepo := detection.NewPostgresRepository(pool)
-	detectionService := detection.NewService(detectionRepo, logger)
+	riskPolicy := detection.RiskPolicy{
+		PolicyVersion:            detection.RiskPolicyVersionV1,
+		ExactBase:                cfg.RiskScoring.ExactBase,
+		ExactCloseTimeBonus:      cfg.RiskScoring.ExactCloseTimeBonus,
+		FuzzyBase:                cfg.RiskScoring.FuzzyBase,
+		FuzzySingleEditBonus:     cfg.RiskScoring.FuzzySingleEditBonus,
+		FuzzyHighSimilarityBonus: cfg.RiskScoring.FuzzyHighSimilarityBonus,
+		FuzzyCloseTimeBonus:      cfg.RiskScoring.FuzzyCloseTimeBonus,
+		FrequencyBase:            cfg.RiskScoring.FrequencyBase,
+		FrequencyHighCountBonus:  cfg.RiskScoring.FrequencyHighCountBonus,
+		AmountBase:               cfg.RiskScoring.AmountBase,
+		AmountHighRatioBonus:     cfg.RiskScoring.AmountHighRatioBonus,
+	}
+	detectionService, err := detection.NewServiceWithPolicy(detectionRepo, riskPolicy, logger)
+	if err != nil {
+		logger.Error("invalid detection risk policy", slog.String("error", err.Error()))
+		return err
+	}
+	logger.Info("detection risk policy initialized",
+		slog.String("policy_version", riskPolicy.PolicyVersion),
+		slog.Int("exact_base", riskPolicy.ExactBase),
+		slog.Int("fuzzy_base", riskPolicy.FuzzyBase),
+		slog.Int("frequency_base", riskPolicy.FrequencyBase),
+		slog.Int("amount_base", riskPolicy.AmountBase),
+	)
 
 	router := apphttp.NewRouter(logger, pool, ingestionService, detectionService)
 	srv := &http.Server{

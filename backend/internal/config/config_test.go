@@ -35,6 +35,21 @@ func TestLoadFromLookup_ValidConfigAndDefaults(t *testing.T) {
 	if cfg.Addr() != "127.0.0.1:8080" {
 		t.Errorf("expected Addr=127.0.0.1:8080, got %q", cfg.Addr())
 	}
+	expectedRisk := RiskScoringConfig{
+		ExactBase:                80,
+		ExactCloseTimeBonus:      10,
+		FuzzyBase:                50,
+		FuzzySingleEditBonus:     10,
+		FuzzyHighSimilarityBonus: 10,
+		FuzzyCloseTimeBonus:      10,
+		FrequencyBase:            45,
+		FrequencyHighCountBonus:  15,
+		AmountBase:               55,
+		AmountHighRatioBonus:     15,
+	}
+	if cfg.RiskScoring != expectedRisk {
+		t.Errorf("expected default RiskScoring %+v, got %+v", expectedRisk, cfg.RiskScoring)
+	}
 }
 
 func TestLoadFromLookup_CustomValidValues(t *testing.T) {
@@ -177,5 +192,63 @@ func TestConfig_LogValueRedactsDatabaseURL(t *testing.T) {
 	}
 	if !strings.Contains(val, "[REDACTED]") {
 		t.Fatalf("expected [REDACTED] in LogValue, got: %s", val)
+	}
+}
+
+func TestLoadFromLookup_RiskScoringWeights(t *testing.T) {
+	t.Run("accepts valid overrides including explicit zero and 100", func(t *testing.T) {
+		cfg, err := LoadFromLookup(mapLookup(map[string]string{
+			"DATABASE_URL":                     "postgres://payguard:secret@localhost:5432/payguard",
+			"RISK_EXACT_BASE":                  "100",
+			"RISK_EXACT_CLOSE_TIME_BONUS":      "0",
+			"RISK_FUZZY_BASE":                  "40",
+			"RISK_FUZZY_SINGLE_EDIT_BONUS":     "15",
+			"RISK_FUZZY_HIGH_SIMILARITY_BONUS": "5",
+			"RISK_FUZZY_CLOSE_TIME_BONUS":      "0",
+			"RISK_FREQUENCY_BASE":              "35",
+			"RISK_FREQUENCY_HIGH_COUNT_BONUS":  "25",
+			"RISK_AMOUNT_BASE":                 "60",
+			"RISK_AMOUNT_HIGH_RATIO_BONUS":     "20",
+		}))
+		if err != nil {
+			t.Fatalf("expected valid risk overrides, got error: %v", err)
+		}
+		if cfg.RiskScoring.ExactBase != 100 || cfg.RiskScoring.ExactCloseTimeBonus != 0 ||
+			cfg.RiskScoring.FuzzyBase != 40 || cfg.RiskScoring.FuzzySingleEditBonus != 15 ||
+			cfg.RiskScoring.FuzzyHighSimilarityBonus != 5 || cfg.RiskScoring.FuzzyCloseTimeBonus != 0 ||
+			cfg.RiskScoring.FrequencyBase != 35 || cfg.RiskScoring.FrequencyHighCountBonus != 25 ||
+			cfg.RiskScoring.AmountBase != 60 || cfg.RiskScoring.AmountHighRatioBonus != 20 {
+			t.Fatalf("unexpected RiskScoring overrides: %+v", cfg.RiskScoring)
+		}
+	})
+
+	riskKeys := []string{
+		"RISK_EXACT_BASE",
+		"RISK_EXACT_CLOSE_TIME_BONUS",
+		"RISK_FUZZY_BASE",
+		"RISK_FUZZY_SINGLE_EDIT_BONUS",
+		"RISK_FUZZY_HIGH_SIMILARITY_BONUS",
+		"RISK_FUZZY_CLOSE_TIME_BONUS",
+		"RISK_FREQUENCY_BASE",
+		"RISK_FREQUENCY_HIGH_COUNT_BONUS",
+		"RISK_AMOUNT_BASE",
+		"RISK_AMOUNT_HIGH_RATIO_BONUS",
+	}
+
+	for _, key := range riskKeys {
+		for _, bad := range []string{"abc", "10.5", "-1", "101"} {
+			t.Run(key+"="+bad, func(t *testing.T) {
+				_, err := LoadFromLookup(mapLookup(map[string]string{
+					"DATABASE_URL": "postgres://payguard:secret@localhost:5432/payguard",
+					key:            bad,
+				}))
+				if err == nil {
+					t.Fatalf("expected error for %s=%q, got nil", key, bad)
+				}
+				if !strings.Contains(err.Error(), key) {
+					t.Errorf("expected error mentioning %s, got %v", key, err)
+				}
+			})
+		}
 	}
 }

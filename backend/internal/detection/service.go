@@ -12,6 +12,7 @@ import (
 type Store interface {
 	LoadTransactionsForDetection(ctx context.Context, limit int) ([]TransactionSnapshot, error)
 	PersistDuplicateAlerts(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error)
+	PersistAnomalyAlerts(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error)
 	ListAlerts(ctx context.Context, query AlertListQuery) (AlertListResult, error)
 }
 
@@ -26,21 +27,38 @@ var (
 	ErrInvalidAlertType = errors.New("unsupported alert_type filter")
 )
 
-// Service orchestrates transaction loading, exact duplicate detection, alert generation, and persistence.
+// Service orchestrates transaction loading, exact/fuzzy/anomaly detection, risk scoring, and persistence.
 type Service struct {
-	store  Store
-	logger *slog.Logger
+	store      Store
+	riskPolicy RiskPolicy
+	logger     *slog.Logger
 }
 
-// NewService creates a new detection Service.
+// NewService creates a new detection Service configured with the default Day 5 RiskPolicy.
 func NewService(store Store, logger *slog.Logger) *Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &Service{
-		store:  store,
-		logger: logger,
+		store:      store,
+		riskPolicy: DefaultRiskPolicy(),
+		logger:     logger,
 	}
+}
+
+// NewServiceWithPolicy creates a new detection Service after validating the supplied RiskPolicy.
+func NewServiceWithPolicy(store Store, policy RiskPolicy, logger *slog.Logger) (*Service, error) {
+	if err := policy.Validate(); err != nil {
+		return nil, err
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Service{
+		store:      store,
+		riskPolicy: policy,
+		logger:     logger,
+	}, nil
 }
 
 // RunExactDuplicateDetection scans committed transactions, detects exact duplicate candidates,
@@ -85,6 +103,7 @@ func (s *Service) RunExactDuplicateDetection(ctx context.Context) (DetectionSumm
 	if analysis.CandidatePairs == 0 {
 		s.logger.InfoContext(ctx, "exact duplicate detection completed",
 			slog.String("detection_type", AlertTypeExactDuplicate),
+			slog.String("policy_version", s.riskPolicy.PolicyVersion),
 			slog.Duration("duration", time.Since(start)),
 			slog.Int("transactions_scanned", analysis.TransactionsScanned),
 			slog.Int("duplicate_groups", analysis.DuplicateGroups),
@@ -104,10 +123,11 @@ func (s *Service) RunExactDuplicateDetection(ctx context.Context) (DetectionSumm
 
 	alertsToPersist := make([]AlertToPersist, 0, len(analysis.Candidates))
 	for _, candidate := range analysis.Candidates {
-		alert, err := BuildExactDuplicateAlert(candidate)
+		alert, err := BuildExactDuplicateAlertWithPolicy(candidate, s.riskPolicy)
 		if err != nil {
 			s.logger.ErrorContext(ctx, "failed to construct exact duplicate alert payload",
 				slog.String("detection_type", AlertTypeExactDuplicate),
+				slog.String("policy_version", s.riskPolicy.PolicyVersion),
 				slog.Duration("duration", time.Since(start)),
 				slog.String("error_category", "alert_build_error"),
 				slog.String("error", err.Error()),
@@ -121,6 +141,7 @@ func (s *Service) RunExactDuplicateDetection(ctx context.Context) (DetectionSumm
 	if err != nil {
 		s.logger.ErrorContext(ctx, "exact duplicate alert persistence failed",
 			slog.String("detection_type", AlertTypeExactDuplicate),
+			slog.String("policy_version", s.riskPolicy.PolicyVersion),
 			slog.Duration("duration", time.Since(start)),
 			slog.Int("transactions_scanned", analysis.TransactionsScanned),
 			slog.Int("duplicate_groups", analysis.DuplicateGroups),
@@ -133,6 +154,7 @@ func (s *Service) RunExactDuplicateDetection(ctx context.Context) (DetectionSumm
 
 	s.logger.InfoContext(ctx, "exact duplicate detection completed",
 		slog.String("detection_type", AlertTypeExactDuplicate),
+		slog.String("policy_version", s.riskPolicy.PolicyVersion),
 		slog.Duration("duration", time.Since(start)),
 		slog.Int("transactions_scanned", analysis.TransactionsScanned),
 		slog.Int("duplicate_groups", analysis.DuplicateGroups),
@@ -198,6 +220,7 @@ func (s *Service) RunFuzzyDuplicateDetection(ctx context.Context) (FuzzyDetectio
 	if analysis.NearDuplicatePairs == 0 {
 		s.logger.InfoContext(ctx, "fuzzy duplicate detection completed",
 			slog.String("detection_type", AlertTypeNearDuplicate),
+			slog.String("policy_version", s.riskPolicy.PolicyVersion),
 			slog.Duration("duration", time.Since(start)),
 			slog.Int("transactions_scanned", analysis.TransactionsScanned),
 			slog.Int("candidate_groups", analysis.CandidateGroups),
@@ -223,10 +246,11 @@ func (s *Service) RunFuzzyDuplicateDetection(ctx context.Context) (FuzzyDetectio
 
 	alertsToPersist := make([]AlertToPersist, 0, len(analysis.Candidates))
 	for _, candidate := range analysis.Candidates {
-		alert, err := BuildNearDuplicateAlert(candidate)
+		alert, err := BuildNearDuplicateAlertWithPolicy(candidate, s.riskPolicy)
 		if err != nil {
 			s.logger.ErrorContext(ctx, "failed to construct near-duplicate alert payload",
 				slog.String("detection_type", AlertTypeNearDuplicate),
+				slog.String("policy_version", s.riskPolicy.PolicyVersion),
 				slog.Duration("duration", time.Since(start)),
 				slog.String("error_category", "alert_build_error"),
 				slog.String("error", err.Error()),
@@ -240,6 +264,7 @@ func (s *Service) RunFuzzyDuplicateDetection(ctx context.Context) (FuzzyDetectio
 	if err != nil {
 		s.logger.ErrorContext(ctx, "near-duplicate alert persistence failed",
 			slog.String("detection_type", AlertTypeNearDuplicate),
+			slog.String("policy_version", s.riskPolicy.PolicyVersion),
 			slog.Duration("duration", time.Since(start)),
 			slog.Int("transactions_scanned", analysis.TransactionsScanned),
 			slog.Int("candidate_groups", analysis.CandidateGroups),
@@ -255,6 +280,7 @@ func (s *Service) RunFuzzyDuplicateDetection(ctx context.Context) (FuzzyDetectio
 
 	s.logger.InfoContext(ctx, "fuzzy duplicate detection completed",
 		slog.String("detection_type", AlertTypeNearDuplicate),
+		slog.String("policy_version", s.riskPolicy.PolicyVersion),
 		slog.Duration("duration", time.Since(start)),
 		slog.Int("transactions_scanned", analysis.TransactionsScanned),
 		slog.Int("candidate_groups", analysis.CandidateGroups),
@@ -276,6 +302,140 @@ func (s *Service) RunFuzzyDuplicateDetection(ctx context.Context) (FuzzyDetectio
 		NearDuplicatePairs:     analysis.NearDuplicatePairs,
 		AlertsCreated:          outcome.AlertsCreated,
 		AlertsAlreadyExisting:  outcome.AlertsAlreadyExisting,
+	}, nil
+}
+
+// RunAnomalyDetection scans committed transactions, evaluates rule-based vendor anomalies
+// (HIGH_PAYMENT_FREQUENCY and UNUSUAL_PAYMENT_AMOUNT), scores each candidate via RiskPolicy,
+// persists previously unseen pending alerts atomically, and returns execution statistics.
+func (s *Service) RunAnomalyDetection(ctx context.Context) (AnomalyDetectionSummary, error) {
+	start := time.Now()
+
+	snapshots, err := s.store.LoadTransactionsForDetection(ctx, MaxTransactionsPerRun+1)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "anomaly detection failed to load transactions",
+			slog.String("detection_type", AlertTypeRuleAnomaly),
+			slog.String("policy_version", s.riskPolicy.PolicyVersion),
+			slog.Duration("duration", time.Since(start)),
+			slog.String("error_category", "load_error"),
+			slog.String("error", err.Error()),
+		)
+		return AnomalyDetectionSummary{}, err
+	}
+
+	analysis, err := DetectAnomalies(ctx, snapshots)
+	if err != nil {
+		var limitErr *LimitError
+		if errors.As(err, &limitErr) {
+			s.logger.WarnContext(ctx, "anomaly detection rejected due to workload limit",
+				slog.String("detection_type", AlertTypeRuleAnomaly),
+				slog.String("policy_version", s.riskPolicy.PolicyVersion),
+				slog.Duration("duration", time.Since(start)),
+				slog.Int("loaded_rows", len(snapshots)),
+				slog.String("error_category", "limit_exceeded"),
+				slog.String("code", limitErr.Code),
+			)
+			return AnomalyDetectionSummary{}, err
+		}
+
+		errCategory := "algorithm_error"
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			errCategory = "context_canceled"
+		}
+		s.logger.ErrorContext(ctx, "anomaly detection algorithm failed",
+			slog.String("detection_type", AlertTypeRuleAnomaly),
+			slog.String("policy_version", s.riskPolicy.PolicyVersion),
+			slog.Duration("duration", time.Since(start)),
+			slog.String("error_category", errCategory),
+			slog.String("error", err.Error()),
+		)
+		return AnomalyDetectionSummary{}, err
+	}
+
+	if analysis.AnomalyCandidates == 0 {
+		s.logger.InfoContext(ctx, "anomaly detection completed",
+			slog.String("detection_type", AlertTypeRuleAnomaly),
+			slog.String("policy_version", s.riskPolicy.PolicyVersion),
+			slog.Duration("duration", time.Since(start)),
+			slog.Int("transactions_scanned", analysis.TransactionsScanned),
+			slog.Int("vendor_groups", analysis.VendorGroups),
+			slog.Int("rules_evaluated", analysis.RulesEvaluated),
+			slog.Int("high_payment_frequency_candidates", 0),
+			slog.Int("unusual_payment_amount_candidates", 0),
+			slog.Int("anomaly_candidates", 0),
+			slog.Int("alerts_created", 0),
+			slog.Int("alerts_already_existing", 0),
+		)
+		return AnomalyDetectionSummary{
+			Status:                         DetectionStatusCompleted,
+			TransactionsScanned:            analysis.TransactionsScanned,
+			VendorGroups:                   analysis.VendorGroups,
+			RulesEvaluated:                 analysis.RulesEvaluated,
+			HighPaymentFrequencyCandidates: 0,
+			UnusualPaymentAmountCandidates: 0,
+			AnomalyCandidates:              0,
+			AlertsCreated:                  0,
+			AlertsAlreadyExisting:          0,
+		}, nil
+	}
+
+	alertsToPersist := make([]AlertToPersist, 0, len(analysis.Candidates))
+	for _, candidate := range analysis.Candidates {
+		alert, err := BuildAnomalyAlertWithPolicy(candidate, s.riskPolicy)
+		if err != nil {
+			s.logger.ErrorContext(ctx, "failed to construct anomaly alert payload",
+				slog.String("detection_type", AlertTypeRuleAnomaly),
+				slog.String("policy_version", s.riskPolicy.PolicyVersion),
+				slog.Duration("duration", time.Since(start)),
+				slog.String("error_category", "alert_build_error"),
+				slog.String("error", err.Error()),
+			)
+			return AnomalyDetectionSummary{}, fmt.Errorf("build anomaly alert: %w", err)
+		}
+		alertsToPersist = append(alertsToPersist, alert)
+	}
+
+	outcome, err := s.store.PersistAnomalyAlerts(ctx, alertsToPersist)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "anomaly alert persistence failed",
+			slog.String("detection_type", AlertTypeRuleAnomaly),
+			slog.String("policy_version", s.riskPolicy.PolicyVersion),
+			slog.Duration("duration", time.Since(start)),
+			slog.Int("transactions_scanned", analysis.TransactionsScanned),
+			slog.Int("vendor_groups", analysis.VendorGroups),
+			slog.Int("high_payment_frequency_candidates", analysis.HighPaymentFrequencyCandidates),
+			slog.Int("unusual_payment_amount_candidates", analysis.UnusualPaymentAmountCandidates),
+			slog.Int("anomaly_candidates", analysis.AnomalyCandidates),
+			slog.String("error_category", "persistence_error"),
+			slog.String("error", err.Error()),
+		)
+		return AnomalyDetectionSummary{}, err
+	}
+
+	s.logger.InfoContext(ctx, "anomaly detection completed",
+		slog.String("detection_type", AlertTypeRuleAnomaly),
+		slog.String("policy_version", s.riskPolicy.PolicyVersion),
+		slog.Duration("duration", time.Since(start)),
+		slog.Int("transactions_scanned", analysis.TransactionsScanned),
+		slog.Int("vendor_groups", analysis.VendorGroups),
+		slog.Int("rules_evaluated", analysis.RulesEvaluated),
+		slog.Int("high_payment_frequency_candidates", analysis.HighPaymentFrequencyCandidates),
+		slog.Int("unusual_payment_amount_candidates", analysis.UnusualPaymentAmountCandidates),
+		slog.Int("anomaly_candidates", analysis.AnomalyCandidates),
+		slog.Int("alerts_created", outcome.AlertsCreated),
+		slog.Int("alerts_already_existing", outcome.AlertsAlreadyExisting),
+	)
+
+	return AnomalyDetectionSummary{
+		Status:                         DetectionStatusCompleted,
+		TransactionsScanned:            analysis.TransactionsScanned,
+		VendorGroups:                   analysis.VendorGroups,
+		RulesEvaluated:                 analysis.RulesEvaluated,
+		HighPaymentFrequencyCandidates: analysis.HighPaymentFrequencyCandidates,
+		UnusualPaymentAmountCandidates: analysis.UnusualPaymentAmountCandidates,
+		AnomalyCandidates:              analysis.AnomalyCandidates,
+		AlertsCreated:                  outcome.AlertsCreated,
+		AlertsAlreadyExisting:          outcome.AlertsAlreadyExisting,
 	}, nil
 }
 

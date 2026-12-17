@@ -1,4 +1,4 @@
-# PayGuard — Engineering Decisions Log (Days 1–4)
+# PayGuard — Engineering Decisions Log (Days 1–5)
 
 This document records the key architectural and technical decisions made across PayGuard. Each entry captures the decision, rationale, alternatives considered, and trade-offs.
 
@@ -363,3 +363,97 @@ This document records the key architectural and technical decisions made across 
 - **Reason:** Legitimate sequential billing (`INV-10001`, `INV-10002`) for recurring fixed-fee services frequently looks identical to a single-digit typo.
 - **Alternative Considered:** Auto-confirming high-similarity fuzzy alerts or blocking vendor payouts automatically.
 - **Trade-Off:** Requires AP analyst review capacity, but avoids false fraud accusations and preserves full auditability.
+
+---
+
+## Day 5 Decisions (Rule-Based Anomaly Detection & Configurable Risk Scoring)
+
+### ED-59: Explainable Financial Rules Instead of Machine Learning
+- **Decision:** Implement deterministic, rule-based anomaly detection (`HIGH_PAYMENT_FREQUENCY` and `UNUSUAL_PAYMENT_AMOUNT`) rather than ML/statistical black-box models.
+- **Reason:** Financial auditing and FinTech operations require transparent, reproducible reasons for every alert (`risk_assessment` factor breakdown and exact rule thresholds) without training datasets or model drift.
+- **Alternative Considered:** Unsupervised ML clustering (Isolation Forest) or external fraud-scoring APIs.
+- **Trade-Off:** Rigid rule thresholds require manual tuning and miss multi-feature non-linear fraud patterns, in exchange for 100% explainability, zero external dependencies, and straightforward interview defensibility.
+
+### ED-60: Vendor-Specific Historical Baselines (`VendorHistoryKey`)
+- **Decision:** Group transactions by `(VendorID, Currency)`—excluding `AmountMinor` and `NormalizedInvoiceReference`—to build vendor-specific baselines.
+- **Reason:** Typical payment sizes and frequencies vary drastically across vendors (e.g., an office stationery vendor vs. a cloud hosting provider); a global average across all vendors would flood large vendors with false positives and miss spikes on small vendors.
+- **Alternative Considered:** Global dataset-wide thresholds or `(VendorID, AmountMinor)` grouping.
+- **Trade-Off:** Vendors with fewer than 5 historical payments in 90 days cannot establish an amount baseline yet.
+
+### ED-61: Two-Pointer Sliding Window for Frequency Detection
+- **Decision:** Sort each vendor bucket by `(TransactionTimestamp, ID)` and evaluate `HIGH_PAYMENT_FREQUENCY` using a monotonic two-pointer sliding window over `[T - 24h, T]`.
+- **Reason:** Advancing `freqLeft` monotonically scans each sorted group in $O(N)$ total time and $O(1)$ extra window state, avoiding $O(N^2)$ nested pair loops and avoiding emitting $k(k-1)/2$ pair alerts per burst.
+- **Alternative Considered:** Nested all-pairs timestamp comparison or fixed calendar-day (`DATE_TRUNC('day', ...)`) buckets.
+- **Trade-Off:** A burst crossing midnight is caught cleanly by a rolling 24h window, while sustained bursts emit one alert per 3rd+ transaction in the window rather than collapsing the entire burst into a single alert.
+
+### ED-62: Median Rather Than Mean for Historical Amount Baselines
+- **Decision:** Use the median of recent historical vendor payments rather than the arithmetic mean.
+- **Reason:** A single prior high-value invoice or past anomaly inflates the arithmetic mean (skewing future baselines upward and hiding subsequent anomalies), whereas the median resists outliers as long as fewer than half of the historical observations are extreme.
+- **Alternative Considered:** Arithmetic mean or mean plus standard deviation ($z$-score).
+- **Trade-Off:** Median ignores dispersion/variance across a vendor's invoices, so vendors with bimodal billing (small retainers plus large quarterly milestones) can still trigger false positives.
+
+### ED-63: Lower Median for Even Observation Counts
+- **Decision:** Select `amounts[(len-1)/2]` (the lower median) when the historical observation count is even, rather than averaging the two middle values.
+- **Reason:** Preserves exact `int64` paise arithmetic without truncation/rounding ambiguity (`(a + b) / 2` losing 0.5 paise or overflowing `a + b` near `math.MaxInt64`).
+- **Alternative Considered:** `(a + b) / 2` integer average or `float64` midpoint.
+- **Trade-Off:** Slightly conservative (picks the lower of the two middle values on even counts), making the `3x`/`5x` threshold marginally easier to reach when `N` is even.
+
+### ED-64: Bounded Historical Observations (`90` Days, `5..20` Payments)
+- **Decision:** Restrict `UNUSUAL_PAYMENT_AMOUNT` baselines to at most the `20` most recent preceding payments within an inclusive `90`-day elapsed window, requiring at least `5` eligible observations and `amount_minor >= 1,000,000` (INR 10,000).
+- **Reason:** Bounding history to $K = 20$ caps median sorting cost to $O(K \log K)$ per eligible transaction and keeps baselines responsive to recent vendor pricing, while the `5`-payment and INR `10,000` floors prevent noisy alerts on new vendors or tiny petty-cash variations.
+- **Alternative Considered:** Unbounded all-time vendor history without a minimum amount floor.
+- **Trade-Off:** Dormant vendors paying once a quarter (only 1–3 payments in 90 days) will not receive an unusual-amount baseline.
+
+### ED-65: Strictly Causal Ordering to Prevent Future-Data Leakage
+- **Decision:** Sort each vendor group by `(TransactionTimestamp ASC, ID ASC)` and build baselines exclusively from preceding records (`index < right`), excluding the current transaction and all later records.
+- **Reason:** In offline batch analysis, including future payments (or the current spike itself) in a transaction's baseline leaks future knowledge and masks an anomalous spike inside its own median.
+- **Alternative Considered:** Including all 90-day transactions regardless of timestamp order relative to the target payment.
+- **Trade-Off:** Equal timestamps break ties deterministically by internal `ID`, which is a documented offline convention rather than a guarantee of physical settlement order at identical timestamps.
+
+### ED-66: Overflow-Safe Integer Financial Threshold Comparisons
+- **Decision:** Check `currentAmountMinor / medianAmountMinor >= multiplier` using exact `int64` division rather than `current >= median * multiplier` or `float64` ratios.
+- **Reason:** Since all persisted `amount_minor` values are strictly positive (`> 0`), `current / median >= M` is mathematically equivalent to `current >= M * median` for positive integers `M` (`3`, `5`), while completely avoiding `int64` multiplication overflow and IEEE-754 floating-point drift.
+- **Alternative Considered:** `median * 3` (risks `int64` overflow for very large values) or `float64` division `>= 3.0`.
+- **Trade-Off:** `display_amount_ratio` in JSON evidence is computed separately as a rounded `float64` for human readability only and never governs rule activation.
+
+### ED-67: Independent Rule-Level Alerts Instead of Combined Anomaly Rows
+- **Decision:** Emit one independent `rule_anomaly` alert per `(transaction_id, rule_code)` rather than merging multiple triggered rules on the same transaction into one alert.
+- **Reason:** Each rule has its own `rule_code`, algorithm-specific evidence schema, risk breakdown, and independent analyst review disposition (`confirmed` vs. `dismissed`), directly matching `uq_alerts_rule_single`.
+- **Alternative Considered:** Combining multiple rules into one `rule_anomaly` row with an array of rule codes.
+- **Trade-Off:** A single transaction triggering both rules generates two alerts in `/api/v1/alerts`, requiring analysts to review each rule finding separately.
+
+### ED-68: Centralized Weighted Risk Scoring (`risk_policy_v1`)
+- **Decision:** Route score calculation and severity mapping for all new alerts (`exact_duplicate`, `near_duplicate`, `HIGH_PAYMENT_FREQUENCY`, `UNUSUAL_PAYMENT_AMOUNT`) through pure functions in `internal/detection/risk.go`.
+- **Reason:** Eliminates scattered hardcoded provisional constants (`80`/`high`, `60`/`medium`), keeps scoring deterministic and unit-testable without HTTP/DB dependencies, and records every triggered and non-triggered factor inside `detection_details.risk_assessment`.
+- **Alternative Considered:** Keeping per-detector hardcoded scores or storing scoring formulas in database tables.
+- **Trade-Off:** Scores remain educational heuristics for prioritization rather than empirically calibrated fraud probabilities.
+
+### ED-69: Startup-Validated Environment Scoring Configuration
+- **Decision:** Load 10 `RISK_*` integer weights (`0..100`) once at startup in `internal/config`, pass them into an immutable `detection.RiskPolicy` via `NewServiceWithPolicy`, and keep `internal/config` and `internal/detection` decoupled (no circular imports).
+- **Reason:** Fails fast on invalid/negative/`>100`/non-integer weights at startup, avoids global mutable policy state across concurrent HTTP requests, and avoids over-engineered hot-reload or admin policy DB editors.
+- **Alternative Considered:** Database-stored dynamic policy tables, YAML rule DSLs, or mutable runtime settings APIs.
+- **Trade-Off:** Changing risk weights requires restarting the server process.
+
+### ED-70: Explicit Score Clamping at `[0, 100]` and Four-Tier Severity
+- **Decision:** Clamp `final_score = min(100, raw_score)` (recording both `raw_score` and `clamped: true/false` in `risk_assessment`) and classify severity into `low` (`0–39`), `medium` (`40–69`), `high` (`70–89`), and `critical` (`90–100`).
+- **Reason:** Enforces `chk_alerts_risk_score` (`BETWEEN 0 AND 100`) and uses all four tiers already supported by `chk_alerts_severity` in `000001_initial_schema.up.sql` without adding an unnecessary migration, while transparently surfacing when custom weights exceed 100.
+- **Alternative Considered:** Rejecting requests whose weights sum above 100 or omitting `critical`.
+- **Trade-Off:** Two alerts with raw scores `105` and `130` both persist `risk_score = 100` (`critical`), distinguished only via `risk_assessment.raw_score`.
+
+### ED-71: Historical Alert Preservation (Immutable-on-Conflict Policy)
+- **Decision:** Keep all existing alerts (including Day 3/4 provisional scores `80`/`high` and `60`/`medium` without `risk_assessment` metadata, plus reviewed `confirmed`/`dismissed` alerts) completely unchanged on detection reruns and config changes.
+- **Reason:** Automatically rewriting historical scores via `ON CONFLICT DO UPDATE` or bulk migrations would invalidate prior analyst audit decisions and mutate `updated_at` timestamps without an audit trail.
+- **Alternative Considered:** Running an automatic rescore migration or overwriting pending alerts on config change.
+- **Trade-Off:** Older pre-Day 5 alerts in `/api/v1/alerts` lack `risk_assessment` JSON metadata; a future controlled re-evaluation workflow with `audit_logs` can address intentional rescoring.
+
+### ED-72: PostgreSQL Rule-Level Idempotency via `uq_alerts_rule_single`
+- **Decision:** Implement `PersistAnomalyAlerts` targeting `ON CONFLICT (transaction_id, rule_code) WHERE alert_type = 'rule_anomaly' AND related_transaction_id IS NULL DO NOTHING RETURNING id`, keeping `PersistDuplicateAlerts` strictly limited to pair-based duplicate types.
+- **Reason:** Directly matches migration `000002`'s partial unique index so concurrent or repeated anomaly runs remain atomic and idempotent without suppressing distinct `rule_code` findings on the same transaction or polluting pair indexes with `NULL`.
+- **Alternative Considered:** Merging duplicate and anomaly persistence into one dynamic SQL query with branching `ON CONFLICT` clauses.
+- **Trade-Off:** Two focused repository methods share a small `persistAlertsInTx` helper, making conflict targets explicit and verifiable.
+
+### ED-73: Bounded Synchronous Execution (`10,000` Transactions & `10,000` Anomaly Candidates)
+- **Decision:** Reuse `MaxTransactionsPerRun = 10,000` (`LIMIT 10001` read detection) and enforce `MaxAnomalyCandidatesPerRun = 10,000` (`HTTP 422 ANOMALY_CANDIDATE_LIMIT_EXCEEDED`), checking `ctx.Err()` throughout loops and computing all candidates before opening a persistence transaction.
+- **Reason:** Prevents OOM or request timeouts on oversized synchronous runs and guarantees zero partial alert persistence if any budget or context deadline is exceeded.
+- **Alternative Considered:** Silently truncating datasets at 10,000 rows or persisting candidates incrementally in chunks.
+- **Trade-Off:** Datasets exceeding 10,000 transactions require moving to indexed SQL window queries or asynchronous batch jobs in a future phase.

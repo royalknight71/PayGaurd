@@ -25,6 +25,7 @@ func NewRouter(logger *slog.Logger, pinger handlers.Pinger, ingestionSvc handler
 	detectionHandler := handlers.NewDetectionHandler(detectionSvc, logger)
 	mux.HandleFunc("POST /api/v1/detection/exact", detectionHandler.RunExactDetection)
 	mux.HandleFunc("POST /api/v1/detection/fuzzy", detectionHandler.RunFuzzyDetection)
+	mux.HandleFunc("POST /api/v1/detection/anomalies", detectionHandler.RunAnomalyDetection)
 	mux.HandleFunc("GET /api/v1/alerts", detectionHandler.ListAlerts)
 
 	var handler http.Handler = mux
