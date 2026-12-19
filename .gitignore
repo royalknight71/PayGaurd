@@ -14,6 +14,13 @@ coverage.out
 node_modules/
 dist/
 build/
+coverage/
+frontend/.env.local
+frontend/.env.*.local
+
+# Temporary test artifacts
+*.tmp
+tmp/
 
 # IDE
 .vscode/

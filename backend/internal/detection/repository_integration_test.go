@@ -1499,3 +1499,88 @@ func TestPostgresIntegration_AnomalyRollbackAndLimitsWithoutPartialAlerts(t *tes
 		t.Fatalf("expected 0 partial alerts on anomaly limit error, got %d", totalAlerts)
 	}
 }
+
+func TestPostgresIntegration_DashboardSummaryAndAlertFilters(t *testing.T) {
+	pool, repo, svc, ingSvc := setupDetectionIntegrationDB(t)
+	ctx := context.Background()
+
+	// Empty DB summary returns sensible zeros.
+	emptySummary, err := svc.GetDashboardSummary(ctx)
+	if err != nil {
+		t.Fatalf("empty GetDashboardSummary failed: %v", err)
+	}
+	if emptySummary != (DashboardSummary{}) {
+		t.Fatalf("expected zero DashboardSummary on empty DB, got %+v", emptySummary)
+	}
+
+	// Seed dataset covering exact_duplicate, near_duplicate, and rule_anomaly.
+	csvData := testCSVHeader +
+		"TXN-DASH-1,V-EXACT,Exact Vendor,INV-1001,5000.00,INR,2026-12-01T10:00:00Z\n" +
+		"TXN-DASH-2,V-EXACT,Exact Vendor,INV-1001,5000.00,INR,2026-12-01T12:00:00Z\n" +
+		"TXN-DASH-3,V-FUZZY,Fuzzy Vendor,INV-2001,4000.00,INR,2026-12-01T10:00:00Z\n" +
+		"TXN-DASH-4,V-FUZZY,Fuzzy Vendor,INV-2007,4000.00,INR,2026-12-02T10:00:00Z\n" +
+		"TXN-DASH-5,V-FREQ,Freq Vendor,INV-3001,1000.00,INR,2026-12-05T10:00:00Z\n" +
+		"TXN-DASH-6,V-FREQ,Freq Vendor,INV-3002,1200.00,INR,2026-12-05T11:00:00Z\n" +
+		"TXN-DASH-7,V-FREQ,Freq Vendor,INV-3003,1400.00,INR,2026-12-05T12:00:00Z\n"
+
+	if _, err := ingSvc.ImportCSV(ctx, "dashboard_seed.csv", []byte(csvData)); err != nil {
+		t.Fatalf("seed CSV failed: %v", err)
+	}
+
+	if _, err := svc.RunExactDuplicateDetection(ctx); err != nil {
+		t.Fatalf("exact detection failed: %v", err)
+	}
+	if _, err := svc.RunFuzzyDuplicateDetection(ctx); err != nil {
+		t.Fatalf("fuzzy detection failed: %v", err)
+	}
+	if _, err := svc.RunAnomalyDetection(ctx); err != nil {
+		t.Fatalf("anomaly detection failed: %v", err)
+	}
+
+	// Mark one alert confirmed in DB to test pending vs confirmed status filtering and counts.
+	if _, err := pool.Exec(ctx, "UPDATE alerts SET status = 'confirmed' WHERE alert_type = 'near_duplicate'"); err != nil {
+		t.Fatalf("update alert status failed: %v", err)
+	}
+
+	summary, err := svc.GetDashboardSummary(ctx)
+	if err != nil {
+		t.Fatalf("GetDashboardSummary failed: %v", err)
+	}
+	if summary.TotalTransactions != 7 || summary.TotalIngestionBatches != 1 || summary.TotalAlerts != 3 {
+		t.Fatalf("unexpected top-level summary counts: %+v", summary)
+	}
+	if summary.PendingAlerts != 2 || summary.HighAndCriticalAlerts != 2 {
+		t.Fatalf("expected PendingAlerts=2 and HighAndCriticalAlerts=2 (exact=90/critical, fuzzy=80/high), got %+v", summary)
+	}
+	if summary.AlertsByType.ExactDuplicate != 1 || summary.AlertsByType.NearDuplicate != 1 || summary.AlertsByType.RuleAnomaly != 1 {
+		t.Fatalf("unexpected AlertsByType: %+v", summary.AlertsByType)
+	}
+	if summary.AlertsBySeverity.Critical != 1 || summary.AlertsBySeverity.High != 1 || summary.AlertsBySeverity.Medium != 1 {
+		t.Fatalf("unexpected AlertsBySeverity: %+v", summary.AlertsBySeverity)
+	}
+
+	// Combined filters + Total + pagination.
+	filtered, err := svc.ListAlerts(ctx, AlertListQuery{
+		Limit:     10,
+		Offset:    0,
+		AlertType: AlertTypeRuleAnomaly,
+		Severity:  SeverityMedium,
+		Status:    AlertStatusPending,
+		Search:    "TXN-DASH-7",
+	})
+	if err != nil {
+		t.Fatalf("filtered ListAlerts failed: %v", err)
+	}
+	if filtered.Total != 1 || len(filtered.Alerts) != 1 || filtered.Alerts[0].ExternalTransactionID != "TXN-DASH-7" {
+		t.Fatalf("unexpected filtered alerts: %+v", filtered)
+	}
+
+	// GetAlertByID works and returns ErrAlertNotFound for unknown IDs.
+	fetched, err := repo.GetAlertByID(ctx, filtered.Alerts[0].ID)
+	if err != nil || fetched.ID != filtered.Alerts[0].ID {
+		t.Fatalf("GetAlertByID failed: %+v, err=%v", fetched, err)
+	}
+	if _, err := repo.GetAlertByID(ctx, 999999); !errors.Is(err, ErrAlertNotFound) {
+		t.Fatalf("expected ErrAlertNotFound, got %v", err)
+	}
+}

@@ -18,8 +18,10 @@ import (
 )
 
 type fakeIngestionService struct {
-	importFn func(ctx context.Context, filename string, data []byte) (ingestion.ImportResult, error)
-	batchFn  func(ctx context.Context, batchID int64) (ingestion.IngestionBatch, error)
+	importFn   func(ctx context.Context, filename string, data []byte) (ingestion.ImportResult, error)
+	batchFn    func(ctx context.Context, batchID int64) (ingestion.IngestionBatch, error)
+	listTxnsFn func(ctx context.Context, query ingestion.TransactionListQuery) (ingestion.TransactionListResult, error)
+	listBatFn  func(ctx context.Context, query ingestion.BatchListQuery) (ingestion.BatchListResult, error)
 }
 
 func (f *fakeIngestionService) ImportCSV(ctx context.Context, filename string, data []byte) (ingestion.ImportResult, error) {
@@ -28,6 +30,14 @@ func (f *fakeIngestionService) ImportCSV(ctx context.Context, filename string, d
 
 func (f *fakeIngestionService) GetBatch(ctx context.Context, batchID int64) (ingestion.IngestionBatch, error) {
 	return f.batchFn(ctx, batchID)
+}
+
+func (f *fakeIngestionService) ListTransactions(ctx context.Context, query ingestion.TransactionListQuery) (ingestion.TransactionListResult, error) {
+	return f.listTxnsFn(ctx, query)
+}
+
+func (f *fakeIngestionService) ListBatches(ctx context.Context, query ingestion.BatchListQuery) (ingestion.BatchListResult, error) {
+	return f.listBatFn(ctx, query)
 }
 
 func buildMultipartRequest(t *testing.T, fieldName, filename string, content []byte) *http.Request {
@@ -293,6 +303,136 @@ func TestIngestionHandler_GetIngestionBatch(t *testing.T) {
 		}
 		if strings.Contains(rec.Body.String(), "connection refused") {
 			t.Fatalf("raw DB error leaked to client: %s", rec.Body.String())
+		}
+	})
+}
+
+func TestIngestionHandler_ListTransactions(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("returns 200 with stringified amount_minor and total", func(t *testing.T) {
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		svc := &fakeIngestionService{
+			listTxnsFn: func(_ context.Context, q ingestion.TransactionListQuery) (ingestion.TransactionListResult, error) {
+				if q.Limit != 10 || q.Offset != 5 || q.Search != "INV101" {
+					t.Fatalf("unexpected query: %+v", q)
+				}
+				return ingestion.TransactionListResult{
+					Transactions: []ingestion.TransactionRecord{
+						{
+							ID:                         1,
+							IngestionBatchID:           2,
+							ExternalTransactionID:      "TXN-1",
+							VendorID:                   "V001",
+							VendorName:                 "Alpha",
+							InvoiceReference:           "INV-101",
+							NormalizedInvoiceReference: "INV101",
+							AmountMinor:                "9007199254740999",
+							Currency:                   "INR",
+							TransactionTimestamp:       now,
+							CreatedAt:                  now,
+						},
+					},
+					Limit:  q.Limit,
+					Offset: q.Offset,
+					Total:  42,
+				}, nil
+			},
+		}
+
+		h := NewIngestionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/transactions?limit=10&offset=5&search=%20INV101%20", nil)
+		rec := httptest.NewRecorder()
+		h.ListTransactions(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"amount_minor":"9007199254740999"`) {
+			t.Fatalf("expected precision-safe string amount_minor, got %s", rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"total":42`) {
+			t.Fatalf("expected total=42, got %s", rec.Body.String())
+		}
+	})
+
+	t.Run("rejects invalid limit, offset, and overly long search", func(t *testing.T) {
+		h := NewIngestionHandler(&fakeIngestionService{}, logger)
+		for _, target := range []string{
+			"/api/v1/transactions?limit=0",
+			"/api/v1/transactions?limit=101",
+			"/api/v1/transactions?limit=abc",
+			"/api/v1/transactions?offset=-1",
+			"/api/v1/transactions?search=" + strings.Repeat("x", ingestion.MaxSearchQueryLen+1),
+		} {
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			rec := httptest.NewRecorder()
+			h.ListTransactions(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("%s: expected 400, got %d", target, rec.Code)
+			}
+		}
+	})
+
+	t.Run("sanitizes internal error and handles nil service", func(t *testing.T) {
+		h := NewIngestionHandler(&fakeIngestionService{
+			listTxnsFn: func(_ context.Context, _ ingestion.TransactionListQuery) (ingestion.TransactionListResult, error) {
+				return ingestion.TransactionListResult{}, errors.New("SQLSTATE 42P01 missing table")
+			},
+		}, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/transactions", nil)
+		rec := httptest.NewRecorder()
+		h.ListTransactions(rec, req)
+		if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "SQLSTATE") {
+			t.Fatalf("expected sanitized 500, got %d (%s)", rec.Code, rec.Body.String())
+		}
+
+		hNil := NewIngestionHandler(nil, logger)
+		reqNil := httptest.NewRequest(http.MethodGet, "/api/v1/transactions", nil)
+		recNil := httptest.NewRecorder()
+		hNil.ListTransactions(recNil, reqNil)
+		if recNil.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503, got %d", recNil.Code)
+		}
+	})
+}
+
+func TestIngestionHandler_ListIngestionBatches(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("returns 200 with batches and pagination", func(t *testing.T) {
+		svc := &fakeIngestionService{
+			listBatFn: func(_ context.Context, q ingestion.BatchListQuery) (ingestion.BatchListResult, error) {
+				if q.Limit != 5 || q.Offset != 10 {
+					t.Fatalf("unexpected query: %+v", q)
+				}
+				return ingestion.BatchListResult{
+					Batches: []ingestion.IngestionBatch{{ID: 3, OriginalFilename: "a.csv", Status: "completed"}},
+					Limit:   q.Limit,
+					Offset:  q.Offset,
+					Total:   12,
+				}, nil
+			},
+		}
+		h := NewIngestionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/ingestion/batches?limit=5&offset=10", nil)
+		rec := httptest.NewRecorder()
+		h.ListIngestionBatches(rec, req)
+
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"total":12`) {
+			t.Fatalf("expected 200 with total=12, got %d (%s)", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("rejects invalid limit or offset", func(t *testing.T) {
+		h := NewIngestionHandler(&fakeIngestionService{}, logger)
+		for _, target := range []string{"/api/v1/ingestion/batches?limit=0", "/api/v1/ingestion/batches?offset=-2"} {
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			rec := httptest.NewRecorder()
+			h.ListIngestionBatches(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("%s: expected 400, got %d", target, rec.Code)
+			}
 		}
 	})
 }

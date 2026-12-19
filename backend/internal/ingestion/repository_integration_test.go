@@ -381,3 +381,76 @@ func TestPostgresIntegration_RollbackOnUnexpectedFailure(t *testing.T) {
 		t.Fatalf("expected full rollback (0 batches, 0 txns), got batches=%d txns=%d", batchRows, txnRows)
 	}
 }
+
+func TestPostgresIntegration_ListTransactionsAndBatches(t *testing.T) {
+	_, repo, svc := setupIntegrationTestDB(t)
+	ctx := context.Background()
+
+	// Empty DB returns non-nil empty slices and zero totals.
+	emptyTxns, err := svc.ListTransactions(ctx, TransactionListQuery{Limit: 20, Offset: 0})
+	if err != nil {
+		t.Fatalf("empty ListTransactions failed: %v", err)
+	}
+	if emptyTxns.Total != 0 || len(emptyTxns.Transactions) != 0 {
+		t.Fatalf("expected empty transactions, got %+v", emptyTxns)
+	}
+
+	emptyBatches, err := svc.ListBatches(ctx, BatchListQuery{Limit: 20, Offset: 0})
+	if err != nil {
+		t.Fatalf("empty ListBatches failed: %v", err)
+	}
+	if emptyBatches.Total != 0 || len(emptyBatches.Batches) != 0 {
+		t.Fatalf("expected empty batches, got %+v", emptyBatches)
+	}
+
+	// Import 2 batches, including an amount exceeding JS Number.MAX_SAFE_INTEGER (9007199254740991).
+	csv1 := validCSVHeader +
+		"TXN-LIST-001,V-ALPHA,Alpha 100% Corp,INV-001,5000.00,INR,2026-12-01T10:00:00Z\n" +
+		"TXN-LIST-002,V-BETA,Beta Logistics,INV-002,1250.75,INR,2026-12-02T10:00:00Z\n"
+	if _, err := svc.ImportCSV(ctx, "first_batch.csv", []byte(csv1)); err != nil {
+		t.Fatalf("import batch 1 failed: %v", err)
+	}
+
+	csv2 := validCSVHeader +
+		"TXN-LIST-003,V-GAMMA,Gamma Enterprise,INV-003,90071992547409.99,INR,2026-12-03T10:00:00Z\n"
+	if _, err := svc.ImportCSV(ctx, "second_batch.csv", []byte(csv2)); err != nil {
+		t.Fatalf("import batch 2 failed: %v", err)
+	}
+
+	page1, err := svc.ListTransactions(ctx, TransactionListQuery{Limit: 2, Offset: 0})
+	if err != nil {
+		t.Fatalf("ListTransactions page 1 failed: %v", err)
+	}
+	if page1.Total != 3 || len(page1.Transactions) != 2 {
+		t.Fatalf("expected total=3, len=2; got total=%d len=%d", page1.Total, len(page1.Transactions))
+	}
+	if page1.Transactions[0].ExternalTransactionID != "TXN-LIST-003" || page1.Transactions[0].AmountMinor != "9007199254740999" {
+		t.Fatalf("expected newest transaction with exact 64-bit amount string, got %+v", page1.Transactions[0])
+	}
+
+	page2, err := svc.ListTransactions(ctx, TransactionListQuery{Limit: 2, Offset: 2})
+	if err != nil {
+		t.Fatalf("ListTransactions page 2 failed: %v", err)
+	}
+	if page2.Total != 3 || len(page2.Transactions) != 1 || page2.Transactions[0].ExternalTransactionID != "TXN-LIST-001" {
+		t.Fatalf("unexpected page 2: %+v", page2)
+	}
+
+	// Literal '%' in search must not match unrelated vendors.
+	searchPercent, err := svc.ListTransactions(ctx, TransactionListQuery{Limit: 20, Offset: 0, Search: "100%"})
+	if err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	if searchPercent.Total != 1 || len(searchPercent.Transactions) != 1 || searchPercent.Transactions[0].ExternalTransactionID != "TXN-LIST-001" {
+		t.Fatalf("expected only TXN-LIST-001 for '100%%', got %+v", searchPercent)
+	}
+
+	// Batch pagination.
+	batchPage1, err := repo.ListBatches(ctx, BatchListQuery{Limit: 1, Offset: 0})
+	if err != nil {
+		t.Fatalf("ListBatches page 1 failed: %v", err)
+	}
+	if batchPage1.Total != 2 || len(batchPage1.Batches) != 1 || batchPage1.Batches[0].OriginalFilename != "second_batch.csv" {
+		t.Fatalf("unexpected batch page 1: %+v", batchPage1)
+	}
+}

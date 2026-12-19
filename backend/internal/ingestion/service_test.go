@@ -11,8 +11,10 @@ import (
 )
 
 type fakeBatchStore struct {
-	persistFn func(ctx context.Context, input PersistBatchInput) (PersistBatchOutcome, error)
-	getFn     func(ctx context.Context, batchID int64) (IngestionBatch, error)
+	persistFn  func(ctx context.Context, input PersistBatchInput) (PersistBatchOutcome, error)
+	getFn      func(ctx context.Context, batchID int64) (IngestionBatch, error)
+	listTxnsFn func(ctx context.Context, query TransactionListQuery) (TransactionListResult, error)
+	listBatFn  func(ctx context.Context, query BatchListQuery) (BatchListResult, error)
 }
 
 func (f *fakeBatchStore) PersistBatch(ctx context.Context, input PersistBatchInput) (PersistBatchOutcome, error) {
@@ -21,6 +23,14 @@ func (f *fakeBatchStore) PersistBatch(ctx context.Context, input PersistBatchInp
 
 func (f *fakeBatchStore) GetBatchByID(ctx context.Context, batchID int64) (IngestionBatch, error) {
 	return f.getFn(ctx, batchID)
+}
+
+func (f *fakeBatchStore) ListTransactions(ctx context.Context, query TransactionListQuery) (TransactionListResult, error) {
+	return f.listTxnsFn(ctx, query)
+}
+
+func (f *fakeBatchStore) ListBatches(ctx context.Context, query BatchListQuery) (BatchListResult, error) {
+	return f.listBatFn(ctx, query)
 }
 
 func discardLogger() *slog.Logger {
@@ -189,4 +199,64 @@ func TestService_ImportCSV_RepositoryFailure(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error from repository failure, got nil")
 	}
+}
+
+func TestService_ListTransactionsAndBatches(t *testing.T) {
+	t.Run("applies defaults, trims search, and normalizes nil slices", func(t *testing.T) {
+		store := &fakeBatchStore{
+			listTxnsFn: func(_ context.Context, q TransactionListQuery) (TransactionListResult, error) {
+				if q.Limit != DefaultTransactionListLimit || q.Offset != 0 || q.Search != "INV-101" {
+					t.Errorf("unexpected query: %+v", q)
+				}
+				return TransactionListResult{Transactions: nil, Limit: q.Limit, Offset: q.Offset, Total: 0}, nil
+			},
+			listBatFn: func(_ context.Context, q BatchListQuery) (BatchListResult, error) {
+				if q.Limit != DefaultBatchListLimit || q.Offset != 0 {
+					t.Errorf("unexpected batch query: %+v", q)
+				}
+				return BatchListResult{Batches: nil, Limit: q.Limit, Offset: q.Offset, Total: 0}, nil
+			},
+		}
+		svc := NewService(store, discardLogger())
+
+		txns, err := svc.ListTransactions(context.Background(), TransactionListQuery{Search: "  INV-101  "})
+		if err != nil {
+			t.Fatalf("ListTransactions unexpected error: %v", err)
+		}
+		if txns.Transactions == nil || len(txns.Transactions) != 0 {
+			t.Fatalf("expected non-nil empty transactions slice, got %+v", txns.Transactions)
+		}
+
+		batches, err := svc.ListBatches(context.Background(), BatchListQuery{})
+		if err != nil {
+			t.Fatalf("ListBatches unexpected error: %v", err)
+		}
+		if batches.Batches == nil || len(batches.Batches) != 0 {
+			t.Fatalf("expected non-nil empty batches slice, got %+v", batches.Batches)
+		}
+	})
+
+	t.Run("validates limits, offsets, and search length", func(t *testing.T) {
+		svc := NewService(&fakeBatchStore{}, discardLogger())
+
+		if _, err := svc.ListTransactions(context.Background(), TransactionListQuery{Limit: -1}); !errors.Is(err, ErrInvalidLimit) {
+			t.Errorf("expected ErrInvalidLimit, got %v", err)
+		}
+		if _, err := svc.ListTransactions(context.Background(), TransactionListQuery{Limit: MaxTransactionListLimit + 1}); !errors.Is(err, ErrInvalidLimit) {
+			t.Errorf("expected ErrInvalidLimit, got %v", err)
+		}
+		if _, err := svc.ListTransactions(context.Background(), TransactionListQuery{Limit: 10, Offset: -1}); !errors.Is(err, ErrInvalidOffset) {
+			t.Errorf("expected ErrInvalidOffset, got %v", err)
+		}
+		if _, err := svc.ListTransactions(context.Background(), TransactionListQuery{Limit: 10, Search: strings.Repeat("a", MaxSearchQueryLen+1)}); !errors.Is(err, ErrInvalidSearch) {
+			t.Errorf("expected ErrInvalidSearch, got %v", err)
+		}
+
+		if _, err := svc.ListBatches(context.Background(), BatchListQuery{Limit: 101}); !errors.Is(err, ErrInvalidLimit) {
+			t.Errorf("expected ErrInvalidLimit, got %v", err)
+		}
+		if _, err := svc.ListBatches(context.Background(), BatchListQuery{Limit: 10, Offset: -5}); !errors.Is(err, ErrInvalidOffset) {
+			t.Errorf("expected ErrInvalidOffset, got %v", err)
+		}
+	})
 }

@@ -41,6 +41,9 @@ const (
 	// MaxAlertListLimit is the maximum allowed page size for GET /api/v1/alerts.
 	MaxAlertListLimit = 100
 
+	// MaxAlertSearchQueryLen bounds the optional search parameter on GET /api/v1/alerts.
+	MaxAlertSearchQueryLen = 128
+
 	// MaxAnomalyCandidatesPerRun bounds the number of single-transaction anomaly alerts generated per run.
 	MaxAnomalyCandidatesPerRun = 10000
 
@@ -139,6 +142,11 @@ const (
 	ErrCodeFuzzyComputationLimitExceeded = "FUZZY_COMPUTATION_LIMIT_EXCEEDED"
 	ErrCodeAnomalyLimitExceeded          = "ANOMALY_CANDIDATE_LIMIT_EXCEEDED"
 	ErrCodeInvalidAlertType              = "INVALID_ALERT_TYPE"
+	ErrCodeInvalidSeverity               = "INVALID_SEVERITY"
+	ErrCodeInvalidAlertStatus            = "INVALID_ALERT_STATUS"
+	ErrCodeInvalidSearch                 = "INVALID_SEARCH"
+	ErrCodeInvalidAlertID                = "INVALID_ALERT_ID"
+	ErrCodeAlertNotFound                 = "ALERT_NOT_FOUND"
 	ErrCodeInvalidLimit                  = "INVALID_LIMIT"
 	ErrCodeInvalidOffset                 = "INVALID_OFFSET"
 )
@@ -509,6 +517,9 @@ type AlertListQuery struct {
 	Limit     int
 	Offset    int
 	AlertType string
+	Severity  string
+	Status    string
+	Search    string
 }
 
 // AlertListResult is the bounded response payload for GET /api/v1/alerts.
@@ -516,12 +527,59 @@ type AlertListResult struct {
 	Alerts []Alert `json:"alerts"`
 	Limit  int     `json:"limit"`
 	Offset int     `json:"offset"`
+	Total  int64   `json:"total"`
+}
+
+// AlertTypeCounts holds alert totals grouped by persisted alert_type.
+type AlertTypeCounts struct {
+	ExactDuplicate int64 `json:"exact_duplicate"`
+	NearDuplicate  int64 `json:"near_duplicate"`
+	RuleAnomaly    int64 `json:"rule_anomaly"`
+}
+
+// AlertSeverityCounts holds alert totals grouped by persisted severity tier.
+type AlertSeverityCounts struct {
+	Low      int64 `json:"low"`
+	Medium   int64 `json:"medium"`
+	High     int64 `json:"high"`
+	Critical int64 `json:"critical"`
+}
+
+// DashboardSummary holds real database aggregates for the Overview dashboard.
+type DashboardSummary struct {
+	TotalTransactions     int64               `json:"total_transactions"`
+	TotalIngestionBatches int64               `json:"total_ingestion_batches"`
+	TotalAlerts           int64               `json:"total_alerts"`
+	PendingAlerts         int64               `json:"pending_alerts"`
+	HighAndCriticalAlerts int64               `json:"high_and_critical_alerts"`
+	AlertsByType          AlertTypeCounts     `json:"alerts_by_type"`
+	AlertsBySeverity      AlertSeverityCounts `json:"alerts_by_severity"`
 }
 
 // IsValidAlertType checks whether t is one of the allowed PostgreSQL alert_type enum values.
 func IsValidAlertType(t string) bool {
 	switch t {
 	case AlertTypeExactDuplicate, AlertTypeNearDuplicate, AlertTypeRuleAnomaly:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidSeverity checks whether s is one of the allowed PostgreSQL severity values.
+func IsValidSeverity(s string) bool {
+	switch s {
+	case SeverityLow, SeverityMedium, SeverityHigh, SeverityCritical:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidAlertStatus checks whether s is one of the allowed PostgreSQL alert status values.
+func IsValidAlertStatus(s string) bool {
+	switch s {
+	case AlertStatusPending, AlertStatusConfirmed, AlertStatusDismissed:
 		return true
 	default:
 		return false

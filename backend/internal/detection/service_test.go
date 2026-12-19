@@ -15,6 +15,8 @@ type fakeDetectionStore struct {
 	persistFn        func(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error)
 	persistAnomalyFn func(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error)
 	listFn           func(ctx context.Context, query AlertListQuery) (AlertListResult, error)
+	getAlertFn       func(ctx context.Context, alertID int64) (Alert, error)
+	dashboardFn      func(ctx context.Context) (DashboardSummary, error)
 }
 
 func (f *fakeDetectionStore) LoadTransactionsForDetection(ctx context.Context, limit int) ([]TransactionSnapshot, error) {
@@ -37,6 +39,14 @@ func (f *fakeDetectionStore) PersistAnomalyAlerts(ctx context.Context, alerts []
 
 func (f *fakeDetectionStore) ListAlerts(ctx context.Context, query AlertListQuery) (AlertListResult, error) {
 	return f.listFn(ctx, query)
+}
+
+func (f *fakeDetectionStore) GetAlertByID(ctx context.Context, alertID int64) (Alert, error) {
+	return f.getAlertFn(ctx, alertID)
+}
+
+func (f *fakeDetectionStore) GetDashboardSummary(ctx context.Context) (DashboardSummary, error) {
+	return f.dashboardFn(ctx)
 }
 
 func TestService_RunExactDuplicateDetection(t *testing.T) {
@@ -574,6 +584,50 @@ func TestService_RunAnomalyDetection(t *testing.T) {
 		}, logger)
 		if _, err := svcCanceled.RunAnomalyDetection(canceledCtx); !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+}
+
+func TestService_ExtendedAlertFiltersAndDashboardSummary(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("validates severity, status, and search bounds", func(t *testing.T) {
+		svc := NewService(&fakeDetectionStore{}, logger)
+		if _, err := svc.ListAlerts(context.Background(), AlertListQuery{Limit: 10, Severity: "bogus"}); !errors.Is(err, ErrInvalidSeverity) {
+			t.Errorf("expected ErrInvalidSeverity, got %v", err)
+		}
+		if _, err := svc.ListAlerts(context.Background(), AlertListQuery{Limit: 10, Status: "unknown"}); !errors.Is(err, ErrInvalidAlertStatus) {
+			t.Errorf("expected ErrInvalidAlertStatus, got %v", err)
+		}
+		if _, err := svc.ListAlerts(context.Background(), AlertListQuery{Limit: 10, Search: "123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"}); !errors.Is(err, ErrInvalidSearch) {
+			t.Errorf("expected ErrInvalidSearch, got %v", err)
+		}
+	})
+
+	t.Run("GetAlert and GetDashboardSummary delegate to store", func(t *testing.T) {
+		svc := NewService(&fakeDetectionStore{
+			getAlertFn: func(_ context.Context, alertID int64) (Alert, error) {
+				if alertID == 10 {
+					return Alert{ID: 10, AlertType: AlertTypeNearDuplicate}, nil
+				}
+				return Alert{}, ErrAlertNotFound
+			},
+			dashboardFn: func(_ context.Context) (DashboardSummary, error) {
+				return DashboardSummary{TotalTransactions: 8, TotalAlerts: 3}, nil
+			},
+		}, logger)
+
+		alert, err := svc.GetAlert(context.Background(), 10)
+		if err != nil || alert.ID != 10 {
+			t.Fatalf("unexpected GetAlert result: %+v, err=%v", alert, err)
+		}
+		if _, err := svc.GetAlert(context.Background(), 99); !errors.Is(err, ErrAlertNotFound) {
+			t.Fatalf("expected ErrAlertNotFound, got %v", err)
+		}
+
+		summary, err := svc.GetDashboardSummary(context.Background())
+		if err != nil || summary.TotalTransactions != 8 || summary.TotalAlerts != 3 {
+			t.Fatalf("unexpected GetDashboardSummary result: %+v, err=%v", summary, err)
 		}
 	})
 }

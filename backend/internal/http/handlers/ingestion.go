@@ -8,7 +8,9 @@ import (
 	"mime"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/royalknight71/PayGaurd/backend/internal/http/response"
 	"github.com/royalknight71/PayGaurd/backend/internal/ingestion"
@@ -23,6 +25,8 @@ const (
 type IngestionService interface {
 	ImportCSV(ctx context.Context, filename string, data []byte) (ingestion.ImportResult, error)
 	GetBatch(ctx context.Context, batchID int64) (ingestion.IngestionBatch, error)
+	ListTransactions(ctx context.Context, query ingestion.TransactionListQuery) (ingestion.TransactionListResult, error)
+	ListBatches(ctx context.Context, query ingestion.BatchListQuery) (ingestion.BatchListResult, error)
 }
 
 // IngestionHandler handles CSV transaction upload and ingestion batch retrieval endpoints.
@@ -173,4 +177,117 @@ func (h *IngestionHandler) GetIngestionBatch(w http.ResponseWriter, r *http.Requ
 	}
 
 	response.JSON(w, http.StatusOK, batch)
+}
+
+// ListTransactions handles GET /api/v1/transactions.
+func (h *IngestionHandler) ListTransactions(w http.ResponseWriter, r *http.Request) {
+	if h.service == nil {
+		response.Error(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Ingestion service is unavailable")
+		return
+	}
+
+	limit, offset, ok := parsePaginationParams(w, r, ingestion.DefaultTransactionListLimit, ingestion.MaxTransactionListLimit)
+	if !ok {
+		return
+	}
+
+	search := strings.TrimSpace(r.URL.Query().Get("search"))
+	if utf8.RuneCountInString(search) > ingestion.MaxSearchQueryLen {
+		response.Error(w, http.StatusBadRequest, ingestion.ErrCodeInvalidSearch, "Query parameter 'search' must not exceed 128 characters")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), defaultBatchQueryTimeout)
+	defer cancel()
+
+	result, err := h.service.ListTransactions(ctx, ingestion.TransactionListQuery{
+		Limit:  limit,
+		Offset: offset,
+		Search: search,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, ingestion.ErrInvalidLimit):
+			response.Error(w, http.StatusBadRequest, ingestion.ErrCodeInvalidLimit, "Query parameter 'limit' must be an integer between 1 and 100")
+		case errors.Is(err, ingestion.ErrInvalidOffset):
+			response.Error(w, http.StatusBadRequest, ingestion.ErrCodeInvalidOffset, "Query parameter 'offset' must be a non-negative integer")
+		case errors.Is(err, ingestion.ErrInvalidSearch):
+			response.Error(w, http.StatusBadRequest, ingestion.ErrCodeInvalidSearch, "Query parameter 'search' must not exceed 128 characters")
+		default:
+			h.logger.ErrorContext(r.Context(), "failed to list transactions",
+				slog.String("error_category", "internal_error"),
+				slog.String("error", err.Error()),
+			)
+			response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to retrieve transactions")
+		}
+		return
+	}
+
+	response.JSON(w, http.StatusOK, result)
+}
+
+// ListIngestionBatches handles GET /api/v1/ingestion/batches.
+func (h *IngestionHandler) ListIngestionBatches(w http.ResponseWriter, r *http.Request) {
+	if h.service == nil {
+		response.Error(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Ingestion service is unavailable")
+		return
+	}
+
+	limit, offset, ok := parsePaginationParams(w, r, ingestion.DefaultBatchListLimit, ingestion.MaxBatchListLimit)
+	if !ok {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), defaultBatchQueryTimeout)
+	defer cancel()
+
+	result, err := h.service.ListBatches(ctx, ingestion.BatchListQuery{
+		Limit:  limit,
+		Offset: offset,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, ingestion.ErrInvalidLimit):
+			response.Error(w, http.StatusBadRequest, ingestion.ErrCodeInvalidLimit, "Query parameter 'limit' must be an integer between 1 and 100")
+		case errors.Is(err, ingestion.ErrInvalidOffset):
+			response.Error(w, http.StatusBadRequest, ingestion.ErrCodeInvalidOffset, "Query parameter 'offset' must be a non-negative integer")
+		default:
+			h.logger.ErrorContext(r.Context(), "failed to list ingestion batches",
+				slog.String("error_category", "internal_error"),
+				slog.String("error", err.Error()),
+			)
+			response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to retrieve ingestion batches")
+		}
+		return
+	}
+
+	response.JSON(w, http.StatusOK, result)
+}
+
+func parsePaginationParams(w http.ResponseWriter, r *http.Request, defaultLimit, maxLimit int) (int, int, bool) {
+	q := r.URL.Query()
+	limit := defaultLimit
+	offset := 0
+
+	if q.Has("limit") {
+		rawLimit := strings.TrimSpace(q.Get("limit"))
+		parsedLimit, err := strconv.Atoi(rawLimit)
+		if err != nil || parsedLimit < 1 || parsedLimit > maxLimit {
+			response.Error(w, http.StatusBadRequest, ingestion.ErrCodeInvalidLimit, "Query parameter 'limit' must be an integer between 1 and 100")
+			return 0, 0, false
+		}
+		limit = parsedLimit
+	}
+
+	if q.Has("offset") {
+		rawOffset := strings.TrimSpace(q.Get("offset"))
+		parsedOffset, err := strconv.Atoi(rawOffset)
+		if err != nil || parsedOffset < 0 {
+			response.Error(w, http.StatusBadRequest, ingestion.ErrCodeInvalidOffset, "Query parameter 'offset' must be a non-negative integer")
+			return 0, 0, false
+		}
+		offset = parsedOffset
+	}
+
+	return limit, offset, true
 }
