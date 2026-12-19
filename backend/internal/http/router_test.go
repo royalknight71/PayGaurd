@@ -26,6 +26,10 @@ type mockIngestionService struct {
 	importErr    error
 	batch        ingestion.IngestionBatch
 	batchErr     error
+	txns         ingestion.TransactionListResult
+	txnsErr      error
+	batches      ingestion.BatchListResult
+	batchesErr   error
 }
 
 func (m mockIngestionService) ImportCSV(_ context.Context, _ string, _ []byte) (ingestion.ImportResult, error) {
@@ -36,13 +40,25 @@ func (m mockIngestionService) GetBatch(_ context.Context, _ int64) (ingestion.In
 	return m.batch, m.batchErr
 }
 
+func (m mockIngestionService) ListTransactions(_ context.Context, _ ingestion.TransactionListQuery) (ingestion.TransactionListResult, error) {
+	return m.txns, m.txnsErr
+}
+
+func (m mockIngestionService) ListBatches(_ context.Context, _ ingestion.BatchListQuery) (ingestion.BatchListResult, error) {
+	return m.batches, m.batchesErr
+}
+
 type mockDetectionService struct {
 	summary        detection.DetectionSummary
 	fuzzySummary   detection.FuzzyDetectionSummary
 	anomalySummary detection.AnomalyDetectionSummary
 	runErr         error
 	alerts         detection.AlertListResult
+	alert          detection.Alert
+	alertErr       error
 	listErr        error
+	dashboard      detection.DashboardSummary
+	dashboardErr   error
 }
 
 func (m mockDetectionService) RunExactDuplicateDetection(_ context.Context) (detection.DetectionSummary, error) {
@@ -59,6 +75,14 @@ func (m mockDetectionService) RunAnomalyDetection(_ context.Context) (detection.
 
 func (m mockDetectionService) ListAlerts(_ context.Context, _ detection.AlertListQuery) (detection.AlertListResult, error) {
 	return m.alerts, m.listErr
+}
+
+func (m mockDetectionService) GetAlert(_ context.Context, _ int64) (detection.Alert, error) {
+	return m.alert, m.alertErr
+}
+
+func (m mockDetectionService) GetDashboardSummary(_ context.Context) (detection.DashboardSummary, error) {
+	return m.dashboard, m.dashboardErr
 }
 
 func TestNewRouter_HealthAndReadyRoutes(t *testing.T) {
@@ -142,6 +166,41 @@ func TestNewRouter_HealthAndReadyRoutes(t *testing.T) {
 		router.ServeHTTP(recList, reqList)
 		if recList.Code != http.StatusOK {
 			t.Fatalf("GET /api/v1/alerts: expected 200, got %d", recList.Code)
+		}
+
+		reqAlertDetail := httptest.NewRequest(http.MethodGet, "/api/v1/alerts/7", nil)
+		recAlertDetail := httptest.NewRecorder()
+		router.ServeHTTP(recAlertDetail, reqAlertDetail)
+		if recAlertDetail.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/alerts/7: expected 200, got %d", recAlertDetail.Code)
+		}
+
+		reqDashboard := httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/summary", nil)
+		recDashboard := httptest.NewRecorder()
+		router.ServeHTTP(recDashboard, reqDashboard)
+		if recDashboard.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/dashboard/summary: expected 200, got %d", recDashboard.Code)
+		}
+	})
+
+	t.Run("transactions and batches list routes are wired", func(t *testing.T) {
+		router := NewRouter(logger, mockPinger{}, mockIngestionService{
+			txns:    ingestion.TransactionListResult{Transactions: []ingestion.TransactionRecord{}, Limit: 20, Offset: 0, Total: 0},
+			batches: ingestion.BatchListResult{Batches: []ingestion.IngestionBatch{}, Limit: 20, Offset: 0, Total: 0},
+		}, nil)
+
+		reqTxns := httptest.NewRequest(http.MethodGet, "/api/v1/transactions", nil)
+		recTxns := httptest.NewRecorder()
+		router.ServeHTTP(recTxns, reqTxns)
+		if recTxns.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/transactions: expected 200, got %d", recTxns.Code)
+		}
+
+		reqBatches := httptest.NewRequest(http.MethodGet, "/api/v1/ingestion/batches", nil)
+		recBatches := httptest.NewRecorder()
+		router.ServeHTTP(recBatches, reqBatches)
+		if recBatches.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/ingestion/batches: expected 200, got %d", recBatches.Code)
 		}
 	})
 }

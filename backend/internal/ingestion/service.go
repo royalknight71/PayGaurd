@@ -2,6 +2,7 @@ package ingestion
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"path"
 	"sort"
@@ -10,10 +11,23 @@ import (
 	"unicode/utf8"
 )
 
+var (
+	// ErrInvalidLimit indicates a pagination limit outside supported bounds [1, 100].
+	ErrInvalidLimit = errors.New("limit must be between 1 and 100")
+
+	// ErrInvalidOffset indicates a negative pagination offset.
+	ErrInvalidOffset = errors.New("offset must be non-negative")
+
+	// ErrInvalidSearch indicates a search query exceeding MaxSearchQueryLen.
+	ErrInvalidSearch = errors.New("search query exceeds maximum allowed length")
+)
+
 // BatchStore defines the minimal persistence contract needed by the ingestion service.
 type BatchStore interface {
 	PersistBatch(ctx context.Context, input PersistBatchInput) (PersistBatchOutcome, error)
 	GetBatchByID(ctx context.Context, batchID int64) (IngestionBatch, error)
+	ListTransactions(ctx context.Context, query TransactionListQuery) (TransactionListResult, error)
+	ListBatches(ctx context.Context, query BatchListQuery) (BatchListResult, error)
 }
 
 // Service orchestrates CSV parsing, validation, normalization, idempotency, and batch persistence.
@@ -163,6 +177,62 @@ func (s *Service) ImportCSV(ctx context.Context, rawFilename string, data []byte
 // GetBatch retrieves metadata and ingestion counts for an existing batch.
 func (s *Service) GetBatch(ctx context.Context, batchID int64) (IngestionBatch, error) {
 	return s.store.GetBatchByID(ctx, batchID)
+}
+
+// ListTransactions validates pagination/search parameters and fetches bounded persisted transactions.
+func (s *Service) ListTransactions(ctx context.Context, query TransactionListQuery) (TransactionListResult, error) {
+	if query.Limit == 0 {
+		query.Limit = DefaultTransactionListLimit
+	}
+	if query.Limit < 1 || query.Limit > MaxTransactionListLimit {
+		return TransactionListResult{}, ErrInvalidLimit
+	}
+	if query.Offset < 0 {
+		return TransactionListResult{}, ErrInvalidOffset
+	}
+	query.Search = strings.TrimSpace(query.Search)
+	if utf8.RuneCountInString(query.Search) > MaxSearchQueryLen {
+		return TransactionListResult{}, ErrInvalidSearch
+	}
+
+	result, err := s.store.ListTransactions(ctx, query)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "failed to list transactions",
+			slog.String("error_category", "query_error"),
+			slog.String("error", err.Error()),
+		)
+		return TransactionListResult{}, err
+	}
+	if result.Transactions == nil {
+		result.Transactions = []TransactionRecord{}
+	}
+	return result, nil
+}
+
+// ListBatches validates pagination parameters and fetches bounded ingestion batch history.
+func (s *Service) ListBatches(ctx context.Context, query BatchListQuery) (BatchListResult, error) {
+	if query.Limit == 0 {
+		query.Limit = DefaultBatchListLimit
+	}
+	if query.Limit < 1 || query.Limit > MaxBatchListLimit {
+		return BatchListResult{}, ErrInvalidLimit
+	}
+	if query.Offset < 0 {
+		return BatchListResult{}, ErrInvalidOffset
+	}
+
+	result, err := s.store.ListBatches(ctx, query)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "failed to list ingestion batches",
+			slog.String("error_category", "query_error"),
+			slog.String("error", err.Error()),
+		)
+		return BatchListResult{}, err
+	}
+	if result.Batches == nil {
+		result.Batches = []IngestionBatch{}
+	}
+	return result, nil
 }
 
 // sanitizeFilename strips path segments and control characters from untrusted client filenames.

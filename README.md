@@ -14,9 +14,9 @@ PayGuard addresses this by ingesting vendor payment records, normalizing monetar
 
 ---
 
-## Current Implementation Status (Day 5)
+## Current Implementation Status (Day 6)
 
-PayGuard is being built incrementally over a 9-day roadmap. **Days 1, 2, 3, 4, and 5 are implemented.** Manual alert review, audit trail workflows, and the React dashboard UI are **not implemented yet** (scheduled for Days 6–9).
+PayGuard is being built incrementally over a 9-day roadmap. **Days 1 through 6 are implemented.** Manual alert review mutations (confirm/dismiss), audit trail workflows, and downloadable reports belong to **Day 7** and are not implemented yet.
 
 ### Implemented (Days 1–5)
 - **Day 1 Foundation:**
@@ -48,10 +48,13 @@ PayGuard is being built incrementally over a 9-day roadmap. **Days 1, 2, 3, 4, a
   - **Centralized Configurable Risk Scoring (`risk_policy_v1`):** Startup-validated environment weights (`RISK_*` in `0..100`), pure scoring across `exact_duplicate`, `near_duplicate`, `HIGH_PAYMENT_FREQUENCY`, and `UNUSUAL_PAYMENT_AMOUNT`, `0–100` score clamping, four-tier severity (`low`, `medium`, `high`, `critical`), explainable `risk_assessment` factor breakdown, and immutable historical alert preservation (pre-Day 5 scores remain untouched)
   - Atomic rule-level persistence (`PersistAnomalyAlerts` targeting `uq_alerts_rule_single` with `related_transaction_id = NULL`) allowing multiple distinct `rule_code` findings on the same transaction
   - REST endpoint: `POST /api/v1/detection/anomalies` and `GET /api/v1/alerts?alert_type=rule_anomaly`
+- **Day 6 Frontend Dashboard & Read APIs (`frontend/`, `internal/http/handlers/`):**
+  - Read and aggregation endpoints: `GET /api/v1/dashboard/summary`, `GET /api/v1/transactions` (with server-side pagination, search, and precision-safe decimal string `amount_minor`), `GET /api/v1/ingestion/batches`, extended `GET /api/v1/alerts` (`severity`, `status`, `search`, `total`), and `GET /api/v1/alerts/{id}`
+  - React + TypeScript + Vite + Tailwind CSS + Recharts financial monitoring dashboard (`frontend/`) with Overview, Transactions (CSV drag-and-drop import, outcome & rejected row viewer, searchable table), Detection Center (sequential execution of Exact, Fuzzy, and Anomaly engines), and Alerts (filterable queue + read-only explainable evidence & `risk_assessment` dialog)
+  - Vite development proxy (`/api`, `/health`, `/ready` -> `VITE_API_PROXY_TARGET`, default `http://127.0.0.1:18080`)
 
-### Planned Features (Days 6–9)
-- **Day 6:** React + TypeScript + Tailwind CSS + Recharts analytics dashboard (`frontend/`)
-- **Day 7:** Manual exception review workflow, audit trail logging, and downloadable reports
+### Planned Features (Days 7–9)
+- **Day 7:** Manual exception review workflow (confirm/dismiss), audit trail logging, and downloadable reports
 - **Day 8:** Synthetic dataset evaluation, integration testing, and performance benchmarking
 - **Day 9:** CI/CD (GitHub Actions), container polish, and final documentation
 
@@ -61,7 +64,7 @@ PayGuard is being built incrementally over a 9-day roadmap. **Days 1, 2, 3, 4, a
 
 - **Backend:** Go (`go1.27.1`), standard library (`net/http`, `encoding/csv`, `crypto/sha256`, `encoding/hex`, `log/slog`, `testing`, `net/http/httptest`)
 - **Database:** PostgreSQL 16 with `github.com/jackc/pgx/v5` (`pgxpool`)
-- **Frontend (Day 6+):** React, TypeScript, Tailwind CSS, Recharts
+- **Frontend (Day 6):** React 18, TypeScript, Vite 6, Tailwind CSS v4, React Router v6, Recharts, Lucide React, Native Fetch API, Vitest + React Testing Library
 - **Architecture:** Modular Monolith (REST / JSON)
 - **Local Infrastructure:** Docker & Docker Compose
 - **CI/CD (Planned):** GitHub Actions
@@ -71,10 +74,10 @@ PayGuard is being built incrementally over a 9-day roadmap. **Days 1, 2, 3, 4, a
 ## High-Level Architecture
 
 ```text
-React Dashboard (Day 6+)
+React Dashboard (`frontend/`, Day 6)
        |
        v
-Go REST API (net/http) [Days 1–5]
+Go REST API (net/http) [Days 1–6]
        |
        v
 Application Services
@@ -422,7 +425,13 @@ Returns `422` (`DETECTION_TRANSACTION_LIMIT_EXCEEDED` or `ANOMALY_CANDIDATE_LIMI
   "offset": 0
 }
 ```
-Returns `400` (`INVALID_LIMIT`, `INVALID_OFFSET`, `INVALID_ALERT_TYPE`) for invalid query parameters (`limit` must be `1..100`, `offset >= 0`).
+Returns `400` (`INVALID_LIMIT`, `INVALID_OFFSET`, `INVALID_ALERT_TYPE`, `INVALID_SEVERITY`, `INVALID_ALERT_STATUS`, `INVALID_SEARCH`) for invalid query parameters (`limit` must be `1..100`, `offset >= 0`, `search <= 128` characters). Day 6 extends `GET /api/v1/alerts` with optional `severity` (`low`, `medium`, `high`, `critical`), `status` (`pending`, `confirmed`, `dismissed`), `search`, and `total` matching record count.
+
+### 8. Dashboard Summary, Transactions, Batches & Alert Detail (Day 6)
+- `GET /api/v1/dashboard/summary`: Returns SQL-aggregated totals (`total_transactions`, `total_ingestion_batches`, `total_alerts`, `pending_alerts`, `high_and_critical_alerts`, `alerts_by_type`, `alerts_by_severity`).
+- `GET /api/v1/transactions?limit=20&offset=0&search=`: Returns paginated transactions ordered by `(transaction_timestamp DESC, id DESC)` with `total` matching count. `amount_minor` is serialized as a decimal string (e.g., `"500000"`) to avoid IEEE-754 precision loss in JavaScript clients for values exceeding `Number.MAX_SAFE_INTEGER`.
+- `GET /api/v1/ingestion/batches?limit=20&offset=0`: Returns paginated ingestion batches ordered by `(created_at DESC, id DESC)` with `total` count.
+- `GET /api/v1/alerts/{id}`: Returns a single persisted alert with transaction references and `detection_details` JSONB (`400` for invalid ID, `404` when missing).
 
 ---
 
@@ -445,6 +454,7 @@ Returns `400` (`INVALID_LIMIT`, `INVALID_OFFSET`, `INVALID_ALERT_TYPE`) for inva
 ## Prerequisites & Local Setup (Windows PowerShell)
 
 - **Go:** `1.22+` (verified with `go1.27.1 windows/amd64`)
+- **Node.js & npm:** `Node v24+` (`v24.22.2` / `npm 11.19.1` verified)
 - **Docker Desktop** (for local PostgreSQL 16)
 - **Git**
 
@@ -494,7 +504,31 @@ curl.exe "http://127.0.0.1:18080/api/v1/alerts?alert_type=rule_anomaly"
 curl.exe "http://127.0.0.1:18080/api/v1/alerts?limit=20&offset=0"
 ```
 
-### 4. Run Automated Tests & Checks
+### 4. Run the Frontend Dashboard (`frontend/`)
+
+1. Install frontend dependencies:
+```powershell
+cd frontend
+npm install
+```
+
+2. Configure proxy target if your backend is not on `http://127.0.0.1:18080` (optional — copy `frontend/.env.example` to `frontend/.env.local` and set `VITE_API_PROXY_TARGET`):
+```powershell
+npm run dev
+```
+
+Open `http://127.0.0.1:5173`. Vite proxies `/api`, `/health`, and `/ready` to `VITE_API_PROXY_TARGET` (default `http://127.0.0.1:18080`).
+
+Frontend verification commands:
+```powershell
+cd frontend
+npm run typecheck
+npm run lint
+npm test
+npm run build
+```
+
+### 5. Run Automated Backend Tests & Checks
 
 #### Unit Tests (No Database Required)
 ```powershell
@@ -560,7 +594,7 @@ go test -race -count=1 ./...
 - **Replay statistics only:** Replayed uploads (`replayed: true`) return persisted batch counts without historical row-level error arrays.
 - **Heuristic risk scores & potential false positives/negatives:** Risk weights (`risk_policy_v1`) are configurable heuristics for alert prioritization, not calibrated fraud probabilities. Pre-Day 5 alerts retain their original provisional scores (`80`/`high` and `60`/`medium`) without `risk_assessment` metadata unless re-evaluated in a future version. Conservative fuzzy and rule thresholds can miss edge cases (false negatives) while still flagging legitimate recurring bursts or seasonal vendor spikes (false positives). All alerts represent **potential** issues requiring human review, not confirmed fraud.
 - **Bounded synchronous detection:** Exact, fuzzy, and anomaly detection scan at most `10,000` transactions per run (`10,000` exact/fuzzy/anomaly candidate limits; fuzzy detection additionally caps comparisons at `50,000` and DP cells at `20,000,000`). Larger cumulative tables will require indexed SQL pre-filtering or asynchronous batched processing.
-- **Remaining roadmap:** Manual alert review, audit trail writes, reporting exports, and the React dashboard are not implemented yet (Days 6–7).
+- **Remaining roadmap:** Manual alert review mutations (confirm/dismiss), audit trail writes, and reporting exports are not implemented yet (Day 7). Alert statuses are read-only on Day 6, and the local development dashboard does not implement user authentication/RBAC yet.
 
 ## Disclaimer
 

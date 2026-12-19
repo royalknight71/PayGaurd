@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -153,6 +154,169 @@ func (r *PostgresRepository) GetBatchByID(ctx context.Context, batchID int64) (I
 		return IngestionBatch{}, fmt.Errorf("query ingestion batch: %w", err)
 	}
 	return batch, nil
+}
+
+var ilikeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+// ListTransactions retrieves bounded, stably ordered transactions with optional server-side search.
+func (r *PostgresRepository) ListTransactions(ctx context.Context, query TransactionListQuery) (TransactionListResult, error) {
+	whereClause := ""
+	var countArgs []any
+	var selectArgs []any
+
+	if query.Search != "" {
+		pattern := "%" + ilikeEscaper.Replace(query.Search) + "%"
+		whereClause = `
+			WHERE (
+				external_transaction_id ILIKE $1 ESCAPE '\'
+				OR vendor_id ILIKE $1 ESCAPE '\'
+				OR vendor_name ILIKE $1 ESCAPE '\'
+				OR invoice_reference ILIKE $1 ESCAPE '\'
+				OR normalized_invoice_reference ILIKE $1 ESCAPE '\'
+			)
+		`
+		countArgs = []any{pattern}
+		selectArgs = []any{pattern, query.Limit, query.Offset}
+	} else {
+		selectArgs = []any{query.Limit, query.Offset}
+	}
+
+	countQuery := "SELECT COUNT(*) FROM transactions " + whereClause
+	var total int64
+	if err := r.pool.QueryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+		return TransactionListResult{}, fmt.Errorf("count transactions: %w", err)
+	}
+
+	limitPlaceholder := "$1"
+	offsetPlaceholder := "$2"
+	if query.Search != "" {
+		limitPlaceholder = "$2"
+		offsetPlaceholder = "$3"
+	}
+
+	selectQuery := fmt.Sprintf(`
+		SELECT
+			id,
+			ingestion_batch_id,
+			external_transaction_id,
+			vendor_id,
+			vendor_name,
+			invoice_reference,
+			normalized_invoice_reference,
+			amount_minor,
+			currency,
+			transaction_timestamp,
+			created_at
+		FROM transactions
+		%s
+		ORDER BY transaction_timestamp DESC, id DESC
+		LIMIT %s OFFSET %s
+	`, whereClause, limitPlaceholder, offsetPlaceholder)
+
+	rows, err := r.pool.Query(ctx, selectQuery, selectArgs...)
+	if err != nil {
+		return TransactionListResult{}, fmt.Errorf("query transactions: %w", err)
+	}
+	defer rows.Close()
+
+	transactions := make([]TransactionRecord, 0)
+	for rows.Next() {
+		var rec TransactionRecord
+		var amountMinor int64
+		var currency string
+		var txnTS time.Time
+		var createdAt time.Time
+
+		if err := rows.Scan(
+			&rec.ID,
+			&rec.IngestionBatchID,
+			&rec.ExternalTransactionID,
+			&rec.VendorID,
+			&rec.VendorName,
+			&rec.InvoiceReference,
+			&rec.NormalizedInvoiceReference,
+			&amountMinor,
+			&currency,
+			&txnTS,
+			&createdAt,
+		); err != nil {
+			return TransactionListResult{}, fmt.Errorf("scan transaction row: %w", err)
+		}
+
+		rec.AmountMinor = strconv.FormatInt(amountMinor, 10)
+		rec.Currency = strings.TrimSpace(currency)
+		rec.TransactionTimestamp = txnTS.UTC()
+		rec.CreatedAt = createdAt.UTC()
+		transactions = append(transactions, rec)
+	}
+
+	if err := rows.Err(); err != nil {
+		return TransactionListResult{}, fmt.Errorf("iterate transaction rows: %w", err)
+	}
+
+	return TransactionListResult{
+		Transactions: transactions,
+		Limit:        query.Limit,
+		Offset:       query.Offset,
+		Total:        total,
+	}, nil
+}
+
+// ListBatches retrieves bounded, stably ordered ingestion batches ordered most recent first.
+func (r *PostgresRepository) ListBatches(ctx context.Context, query BatchListQuery) (BatchListResult, error) {
+	const countQuery = `SELECT COUNT(*) FROM ingestion_batches`
+	var total int64
+	if err := r.pool.QueryRow(ctx, countQuery).Scan(&total); err != nil {
+		return BatchListResult{}, fmt.Errorf("count ingestion batches: %w", err)
+	}
+
+	const selectQuery = `
+		SELECT id, original_filename, file_hash, status, total_rows, accepted_rows, rejected_rows, created_at, completed_at
+		FROM ingestion_batches
+		ORDER BY created_at DESC, id DESC
+		LIMIT $1 OFFSET $2
+	`
+	rows, err := r.pool.Query(ctx, selectQuery, query.Limit, query.Offset)
+	if err != nil {
+		return BatchListResult{}, fmt.Errorf("query ingestion batches: %w", err)
+	}
+	defer rows.Close()
+
+	batches := make([]IngestionBatch, 0)
+	for rows.Next() {
+		var batch IngestionBatch
+		var createdAt time.Time
+		if err := rows.Scan(
+			&batch.ID,
+			&batch.OriginalFilename,
+			&batch.FileHash,
+			&batch.Status,
+			&batch.TotalRows,
+			&batch.AcceptedRows,
+			&batch.RejectedRows,
+			&createdAt,
+			&batch.CompletedAt,
+		); err != nil {
+			return BatchListResult{}, fmt.Errorf("scan ingestion batch row: %w", err)
+		}
+		batch.CreatedAt = createdAt.UTC()
+		if batch.CompletedAt != nil {
+			utc := batch.CompletedAt.UTC()
+			batch.CompletedAt = &utc
+		}
+		batches = append(batches, batch)
+	}
+
+	if err := rows.Err(); err != nil {
+		return BatchListResult{}, fmt.Errorf("iterate ingestion batch rows: %w", err)
+	}
+
+	return BatchListResult{
+		Batches: batches,
+		Limit:   query.Limit,
+		Offset:  query.Offset,
+		Total:   total,
+	}, nil
 }
 
 func insertOrFetchBatch(ctx context.Context, tx pgx.Tx, filename, fileHash string) (IngestionBatch, bool, error) {

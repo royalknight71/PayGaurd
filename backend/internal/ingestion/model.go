@@ -28,6 +28,16 @@ const (
 	BatchStatusProcessing = "processing"
 	BatchStatusCompleted  = "completed"
 	BatchStatusFailed     = "failed"
+
+	DefaultTransactionListLimit = 20
+	MaxTransactionListLimit     = 100
+	DefaultBatchListLimit       = 20
+	MaxBatchListLimit           = 100
+	MaxSearchQueryLen           = 128
+
+	ErrCodeInvalidLimit  = "INVALID_LIMIT"
+	ErrCodeInvalidOffset = "INVALID_OFFSET"
+	ErrCodeInvalidSearch = "INVALID_SEARCH"
 )
 
 // Column length limits aligned with PostgreSQL VARCHAR column definitions.
@@ -166,6 +176,51 @@ type ImportResult struct {
 	RejectedRows    int         `json:"rejected_rows"`
 	Errors          *[]RowError `json:"errors,omitempty"`
 	ErrorsTruncated *bool       `json:"errors_truncated,omitempty"`
+}
+
+// TransactionRecord represents a persisted transaction returned by GET /api/v1/transactions.
+// AmountMinor is serialized as a decimal string to preserve full 64-bit integer precision in JavaScript clients.
+type TransactionRecord struct {
+	ID                         int64     `json:"id"`
+	IngestionBatchID           int64     `json:"ingestion_batch_id"`
+	ExternalTransactionID      string    `json:"external_transaction_id"`
+	VendorID                   string    `json:"vendor_id"`
+	VendorName                 string    `json:"vendor_name"`
+	InvoiceReference           string    `json:"invoice_reference"`
+	NormalizedInvoiceReference string    `json:"normalized_invoice_reference"`
+	AmountMinor                string    `json:"amount_minor"`
+	Currency                   string    `json:"currency"`
+	TransactionTimestamp       time.Time `json:"transaction_timestamp"`
+	CreatedAt                  time.Time `json:"created_at"`
+}
+
+// TransactionListQuery defines validated pagination and search parameters for listing transactions.
+type TransactionListQuery struct {
+	Limit  int
+	Offset int
+	Search string
+}
+
+// TransactionListResult is the bounded response payload for GET /api/v1/transactions.
+type TransactionListResult struct {
+	Transactions []TransactionRecord `json:"transactions"`
+	Limit        int                 `json:"limit"`
+	Offset       int                 `json:"offset"`
+	Total        int64               `json:"total"`
+}
+
+// BatchListQuery defines validated pagination parameters for listing ingestion batches.
+type BatchListQuery struct {
+	Limit  int
+	Offset int
+}
+
+// BatchListResult is the bounded response payload for GET /api/v1/ingestion/batches.
+type BatchListResult struct {
+	Batches []IngestionBatch `json:"batches"`
+	Limit   int              `json:"limit"`
+	Offset  int              `json:"offset"`
+	Total   int64            `json:"total"`
 }
 
 // SameFinancialIdentity compares two normalized transactions sharing the same external_transaction_id.

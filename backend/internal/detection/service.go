@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Store defines the minimal persistence contract needed by the detection service.
@@ -14,6 +16,8 @@ type Store interface {
 	PersistDuplicateAlerts(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error)
 	PersistAnomalyAlerts(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error)
 	ListAlerts(ctx context.Context, query AlertListQuery) (AlertListResult, error)
+	GetAlertByID(ctx context.Context, alertID int64) (Alert, error)
+	GetDashboardSummary(ctx context.Context) (DashboardSummary, error)
 }
 
 var (
@@ -25,6 +29,18 @@ var (
 
 	// ErrInvalidAlertType indicates an unsupported alert_type filter value.
 	ErrInvalidAlertType = errors.New("unsupported alert_type filter")
+
+	// ErrInvalidSeverity indicates an unsupported severity filter value.
+	ErrInvalidSeverity = errors.New("unsupported severity filter")
+
+	// ErrInvalidAlertStatus indicates an unsupported status filter value.
+	ErrInvalidAlertStatus = errors.New("unsupported alert status filter")
+
+	// ErrInvalidSearch indicates a search query exceeding MaxAlertSearchQueryLen.
+	ErrInvalidSearch = errors.New("search query exceeds maximum allowed length")
+
+	// ErrAlertNotFound is returned when an alert ID does not exist.
+	ErrAlertNotFound = errors.New("alert not found")
 )
 
 // Service orchestrates transaction loading, exact/fuzzy/anomaly detection, risk scoring, and persistence.
@@ -453,6 +469,16 @@ func (s *Service) ListAlerts(ctx context.Context, query AlertListQuery) (AlertLi
 	if query.AlertType != "" && !IsValidAlertType(query.AlertType) {
 		return AlertListResult{}, ErrInvalidAlertType
 	}
+	if query.Severity != "" && !IsValidSeverity(query.Severity) {
+		return AlertListResult{}, ErrInvalidSeverity
+	}
+	if query.Status != "" && !IsValidAlertStatus(query.Status) {
+		return AlertListResult{}, ErrInvalidAlertStatus
+	}
+	query.Search = strings.TrimSpace(query.Search)
+	if utf8.RuneCountInString(query.Search) > MaxAlertSearchQueryLen {
+		return AlertListResult{}, ErrInvalidSearch
+	}
 
 	result, err := s.store.ListAlerts(ctx, query)
 	if err != nil {
@@ -466,4 +492,33 @@ func (s *Service) ListAlerts(ctx context.Context, query AlertListQuery) (AlertLi
 		result.Alerts = []Alert{}
 	}
 	return result, nil
+}
+
+// GetAlert retrieves a single persisted alert by ID.
+func (s *Service) GetAlert(ctx context.Context, alertID int64) (Alert, error) {
+	alert, err := s.store.GetAlertByID(ctx, alertID)
+	if err != nil {
+		if !errors.Is(err, ErrAlertNotFound) {
+			s.logger.ErrorContext(ctx, "failed to retrieve detection alert",
+				slog.Int64("alert_id", alertID),
+				slog.String("error_category", "query_error"),
+				slog.String("error", err.Error()),
+			)
+		}
+		return Alert{}, err
+	}
+	return alert, nil
+}
+
+// GetDashboardSummary retrieves aggregated transaction, ingestion batch, and alert statistics.
+func (s *Service) GetDashboardSummary(ctx context.Context) (DashboardSummary, error) {
+	summary, err := s.store.GetDashboardSummary(ctx)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "failed to load dashboard summary",
+			slog.String("error_category", "query_error"),
+			slog.String("error", err.Error()),
+		)
+		return DashboardSummary{}, err
+	}
+	return summary, nil
 }

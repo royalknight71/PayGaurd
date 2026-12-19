@@ -20,6 +20,8 @@ type fakeDetectionService struct {
 	runFuzzyFn   func(ctx context.Context) (detection.FuzzyDetectionSummary, error)
 	runAnomalyFn func(ctx context.Context) (detection.AnomalyDetectionSummary, error)
 	listFn       func(ctx context.Context, query detection.AlertListQuery) (detection.AlertListResult, error)
+	getAlertFn   func(ctx context.Context, alertID int64) (detection.Alert, error)
+	dashboardFn  func(ctx context.Context) (detection.DashboardSummary, error)
 }
 
 func (f *fakeDetectionService) RunExactDuplicateDetection(ctx context.Context) (detection.DetectionSummary, error) {
@@ -42,6 +44,14 @@ func (f *fakeDetectionService) RunAnomalyDetection(ctx context.Context) (detecti
 
 func (f *fakeDetectionService) ListAlerts(ctx context.Context, query detection.AlertListQuery) (detection.AlertListResult, error) {
 	return f.listFn(ctx, query)
+}
+
+func (f *fakeDetectionService) GetAlert(ctx context.Context, alertID int64) (detection.Alert, error) {
+	return f.getAlertFn(ctx, alertID)
+}
+
+func (f *fakeDetectionService) GetDashboardSummary(ctx context.Context) (detection.DashboardSummary, error) {
+	return f.dashboardFn(ctx)
 }
 
 func TestDetectionHandler_RunExactDetection(t *testing.T) {
@@ -630,6 +640,127 @@ func TestDetectionHandler_RunAnomalyDetection(t *testing.T) {
 			strings.Contains(body, `"related_transaction_id"`) ||
 			strings.Contains(body, `"related_external_transaction_id"`) {
 			t.Fatalf("unexpected nullable serialization in rule_anomaly response: %s", body)
+		}
+	})
+}
+
+func TestDetectionHandler_ExtendedAlertsAndDashboard(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("ListAlerts parses severity, status, and search filters", func(t *testing.T) {
+		svc := &fakeDetectionService{
+			listFn: func(_ context.Context, q detection.AlertListQuery) (detection.AlertListResult, error) {
+				if q.AlertType != detection.AlertTypeExactDuplicate ||
+					q.Severity != detection.SeverityHigh ||
+					q.Status != detection.AlertStatusPending ||
+					q.Search != "TXN-101" {
+					t.Fatalf("unexpected filters: %+v", q)
+				}
+				return detection.AlertListResult{Alerts: []detection.Alert{}, Limit: q.Limit, Offset: q.Offset, Total: 3}, nil
+			},
+		}
+		h := NewDetectionHandler(svc, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/alerts?alert_type=exact_duplicate&severity=high&status=pending&search=TXN-101", nil)
+		rec := httptest.NewRecorder()
+		h.ListAlerts(rec, req)
+
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"total":3`) {
+			t.Fatalf("expected 200 with total=3, got %d (%s)", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("ListAlerts rejects invalid severity, status, and search length", func(t *testing.T) {
+		h := NewDetectionHandler(&fakeDetectionService{}, logger)
+		for _, target := range []string{
+			"/api/v1/alerts?severity=extreme",
+			"/api/v1/alerts?status=archived",
+			"/api/v1/alerts?search=" + strings.Repeat("s", detection.MaxAlertSearchQueryLen+1),
+		} {
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			rec := httptest.NewRecorder()
+			h.ListAlerts(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("%s: expected 400, got %d", target, rec.Code)
+			}
+		}
+	})
+
+	t.Run("GetAlert handles 200, 400, 404, and 500", func(t *testing.T) {
+		mux := http.NewServeMux()
+		h := NewDetectionHandler(&fakeDetectionService{
+			getAlertFn: func(_ context.Context, alertID int64) (detection.Alert, error) {
+				if alertID == 999 {
+					return detection.Alert{}, detection.ErrAlertNotFound
+				}
+				if alertID == 500 {
+					return detection.Alert{}, errors.New("SQLSTATE 42000")
+				}
+				return detection.Alert{ID: alertID, AlertType: detection.AlertTypeExactDuplicate}, nil
+			},
+		}, logger)
+		mux.HandleFunc("GET /api/v1/alerts/{id}", h.GetAlert)
+
+		rec200 := httptest.NewRecorder()
+		mux.ServeHTTP(rec200, httptest.NewRequest(http.MethodGet, "/api/v1/alerts/5", nil))
+		if rec200.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec200.Code)
+		}
+
+		rec400 := httptest.NewRecorder()
+		mux.ServeHTTP(rec400, httptest.NewRequest(http.MethodGet, "/api/v1/alerts/abc", nil))
+		if rec400.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d", rec400.Code)
+		}
+
+		rec404 := httptest.NewRecorder()
+		mux.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/api/v1/alerts/999", nil))
+		if rec404.Code != http.StatusNotFound {
+			t.Fatalf("expected 404, got %d", rec404.Code)
+		}
+
+		rec500 := httptest.NewRecorder()
+		mux.ServeHTTP(rec500, httptest.NewRequest(http.MethodGet, "/api/v1/alerts/500", nil))
+		if rec500.Code != http.StatusInternalServerError || strings.Contains(rec500.Body.String(), "SQLSTATE") {
+			t.Fatalf("expected sanitized 500, got %d (%s)", rec500.Code, rec500.Body.String())
+		}
+	})
+
+	t.Run("GetDashboardSummary handles 200, 500, and nil service", func(t *testing.T) {
+		h := NewDetectionHandler(&fakeDetectionService{
+			dashboardFn: func(_ context.Context) (detection.DashboardSummary, error) {
+				return detection.DashboardSummary{
+					TotalTransactions:     15,
+					TotalIngestionBatches: 3,
+					TotalAlerts:           4,
+					PendingAlerts:         4,
+					HighAndCriticalAlerts: 2,
+					AlertsByType:          detection.AlertTypeCounts{ExactDuplicate: 1, NearDuplicate: 1, RuleAnomaly: 2},
+					AlertsBySeverity:      detection.AlertSeverityCounts{Medium: 2, High: 1, Critical: 1},
+				}, nil
+			},
+		}, logger)
+		rec := httptest.NewRecorder()
+		h.GetDashboardSummary(rec, httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/summary", nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"total_transactions":15`) {
+			t.Fatalf("expected 200 with summary, got %d (%s)", rec.Code, rec.Body.String())
+		}
+
+		hErr := NewDetectionHandler(&fakeDetectionService{
+			dashboardFn: func(_ context.Context) (detection.DashboardSummary, error) {
+				return detection.DashboardSummary{}, errors.New("SQLSTATE 08006")
+			},
+		}, logger)
+		recErr := httptest.NewRecorder()
+		hErr.GetDashboardSummary(recErr, httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/summary", nil))
+		if recErr.Code != http.StatusInternalServerError || strings.Contains(recErr.Body.String(), "SQLSTATE") {
+			t.Fatalf("expected sanitized 500, got %d", recErr.Code)
+		}
+
+		hNil := NewDetectionHandler(nil, logger)
+		recNil := httptest.NewRecorder()
+		hNil.GetDashboardSummary(recNil, httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/summary", nil))
+		if recNil.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503, got %d", recNil.Code)
 		}
 	})
 }
