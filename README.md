@@ -14,11 +14,11 @@ PayGuard addresses this by ingesting vendor payment records, normalizing monetar
 
 ---
 
-## Current Implementation Status (Day 7)
+## Current Implementation Status (Day 8)
 
-PayGuard is being built incrementally over a 9-day roadmap. **Days 1 through 7 are implemented.** Synthetic evaluation/benchmarking (Day 8) and CI/CD polish (Day 9) remain planned.
+PayGuard is being built incrementally over a 9-day roadmap. **Days 1 through 8 are implemented.** CI/CD (GitHub Actions), container polish, and final wrap-up remain planned for **Day 9**.
 
-### Implemented (Days 1–7)
+### Implemented (Days 1–8)
 - **Day 1 Foundation:**
   - Financial domain fundamentals, requirements, HLD, LLD, database design, engineering decision log, and Day 1 interview learning notes under `docs/`
   - Versioned PostgreSQL 16 schema migrations (`000001_initial_schema.*` and `000002_alert_deduplication_and_rules.*`) and `docker-compose.yml`
@@ -58,9 +58,12 @@ PayGuard is being built incrementally over a 9-day roadmap. **Days 1 through 7 a
   - Safe idempotent replay (`replayed: true` preserving original timestamp without duplicate audit entries) and strict `409 REVIEW_CONFLICT` protection under concurrent or conflicting requests
   - Read-only paginated audit trail (`GET /api/v1/audit-logs`), extended dashboard review counts (`pending_alerts`, `confirmed_alerts`, `dismissed_alerts`), and formula-injection-safe filtered CSV export (`GET /api/v1/reports/alerts.csv`, capped at `10,000` rows)
   - Frontend review confirmation workflow in `AlertDetailsDialog`, filtered **Export CSV** action on `AlertsPage`, review breakdown on `OverviewPage`, and dedicated `AuditTrailPage` (`/audit-logs`)
+- **Day 8 Testing, Benchmarking & Optimization (`backend/cmd/generate-dataset/`, `docs/performance.md`):**
+  - Deterministic synthetic dataset CLI (`go run ./cmd/generate-dataset -count 1000 -seed 42 -scenario mixed -out ../data/generated/mixed_1000.csv`) supporting `ordinary`, `exact`, `fuzzy`, `frequency`, `unusual_amount`, `mixed`, and `concentrated` workloads
+  - Go detection algorithm benchmarks (`BenchmarkDetectExactDuplicates`, `BenchmarkLevenshteinDistance`, `BenchmarkDetectFuzzyDuplicates`, `BenchmarkDetectAnomalies`), reusable rolling-row DP scratch buffers + ASCII fast-path in fuzzy matching, edge-case coverage, and isolated PostgreSQL end-to-end + `EXPLAIN (ANALYZE, BUFFERS)` verification
+  - Route-based `React.lazy` + `Suspense` code splitting in `frontend/src/App.tsx` reducing initial entry JS from `716.48 kB` (`197.66 kB` gzip) to `191.21 kB` (`61.93 kB` gzip)
 
-### Planned Features (Days 8–9)
-- **Day 8:** Synthetic dataset evaluation, integration testing, and performance benchmarking
+### Planned Features (Day 9)
 - **Day 9:** CI/CD (GitHub Actions), container polish, and final documentation
 
 ---
@@ -628,6 +631,7 @@ go test -race -count=1 ./...
 - [High-Level Architecture](docs/architecture.md)
 - [Low-Level Design](docs/low-level-design.md)
 - [PostgreSQL Database Design](docs/database-design.md)
+- [Performance & Benchmarks (Day 8)](docs/performance.md)
 - [Engineering Decisions Log](docs/engineering-decisions.md)
 - [Day 1 Learning & Interview Notes](docs/day-01-learning-notes.md)
 - [Day 2 Learning & Interview Notes](docs/day-02-learning-notes.md)
@@ -648,7 +652,7 @@ go test -race -count=1 ./...
 - **Bounded synchronous detection:** Exact, fuzzy, and anomaly detection scan at most `10,000` transactions per run (`10,000` exact/fuzzy/anomaly candidate limits; fuzzy detection additionally caps comparisons at `50,000` and DP cells at `20,000,000`). Larger cumulative tables will require indexed SQL pre-filtering or asynchronous batched processing.
 - **Local reviewer identity limitation:** PayGuard has no user authentication or RBAC in this MVP. All manual alert reviews record a fixed server-side simulated actor (`local-reviewer`) and must not be interpreted as cryptographically verified or authenticated human identities. Audit logs are append-only by application design, not database-level tamper-proof cryptography.
 - **CSV export bounds:** `GET /api/v1/reports/alerts.csv` is capped at `10,000` matching records per request (`422 EXPORT_ROW_LIMIT_EXCEEDED` when exceeded).
-- **Remaining roadmap:** Synthetic dataset benchmarking and full evaluation (Day 8) plus CI/CD and container polish (Day 9) remain planned.
+- **Remaining roadmap:** CI/CD (GitHub Actions) and container polish remain planned for Day 9.
 
 ## Disclaimer
 

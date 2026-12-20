@@ -1817,12 +1817,21 @@ func TestPostgresIntegration_AlertReviewAuditIdempotencyAndConcurrency(t *testin
 		t.Fatalf("expected exactly 1 audit entry after concurrent reviews, got %d", gammaAudits.Total)
 	}
 
+	gammaAlert, err := svc.GetAlert(ctx, exactGamma.ID)
+	if err != nil {
+		t.Fatalf("get gamma alert failed: %v", err)
+	}
+	expectedDismissedCount := 1
+	if gammaAlert.Status == AlertStatusDismissed {
+		expectedDismissedCount = 2
+	}
+
 	// 10. Filtered CSV export returns matching records.
 	csvBytes, count, err := svc.ExportAlertsCSV(ctx, AlertListQuery{Status: AlertStatusDismissed})
 	if err != nil {
 		t.Fatalf("ExportAlertsCSV failed: %v", err)
 	}
-	if count != 1 || !strings.Contains(string(csvBytes), "TXN-REV-3") || strings.Contains(string(csvBytes), "TXN-REV-1") {
-		t.Fatalf("unexpected filtered CSV export (count=%d): %s", count, string(csvBytes))
+	if count != expectedDismissedCount || !strings.Contains(string(csvBytes), "TXN-REV-3") || strings.Contains(string(csvBytes), "TXN-REV-1") {
+		t.Fatalf("unexpected filtered CSV export (count=%d, expected=%d): %s", count, expectedDismissedCount, string(csvBytes))
 	}
 }
