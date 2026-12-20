@@ -1,7 +1,31 @@
-import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Info, ShieldCheck, X } from 'lucide-react';
-import type { Alert, DetectionDetails } from '../../types/api';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  History,
+  Info,
+  ShieldCheck,
+  X,
+  XCircle,
+} from 'lucide-react';
+import {
+  getErrorMessage,
+  isAbortError,
+  listAuditLogs,
+  PayGuardApiError,
+  reviewAlert,
+} from '../../api/client';
+import type {
+  Alert,
+  AlertReviewDecision,
+  AlertReviewResult,
+  AuditLogEntry,
+  DetectionDetails,
+} from '../../types/api';
+import {
+  formatAlertStatus,
   formatAlertType,
   formatDurationSeconds,
   formatMinorAmount,
@@ -11,11 +35,19 @@ import {
 import { SeverityBadge } from '../ui/SeverityBadge';
 import { StatusBadge } from '../ui/StatusBadge';
 
+const MAX_REVIEW_NOTE_CHARS = 500;
+
 export interface AlertDetailsDialogProps {
   alert: Alert | null;
   loading?: boolean;
   errorMessage?: string | null;
   onClose: () => void;
+  onAlertReviewed?: (alertId: number, result: AlertReviewResult) => void;
+  onRefreshAlert?: (alertId: number) => Promise<void> | void;
+}
+
+function countUnicodeRunes(value: string): number {
+  return Array.from(value).length;
 }
 
 function EvidenceRow({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {
@@ -181,11 +213,26 @@ export function AlertDetailsDialog({
   loading = false,
   errorMessage = null,
   onClose,
+  onAlertReviewed,
+  onRefreshAlert,
 }: AlertDetailsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [showRawJson, setShowRawJson] = useState(false);
 
+  const [reviewNote, setReviewNote] = useState('');
+  const [pendingDecision, setPendingDecision] = useState<AlertReviewDecision | null>(null);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<{ message: string; code?: string } | null>(null);
+  const [submitSuccess, setSubmitSuccess] = useState<AlertReviewResult | null>(null);
+
+  const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditReloadToken, setAuditReloadToken] = useState(0);
+
   const isOpen = Boolean(alert) || loading || Boolean(errorMessage);
+  const alertId = alert?.id ?? null;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -199,6 +246,126 @@ export function AlertDetailsDialog({
       dialog.close();
     }
   }, [isOpen]);
+
+  useEffect(() => {
+    setReviewNote('');
+    setPendingDecision(null);
+    setValidationError(null);
+    setSubmitError(null);
+    setSubmitSuccess(null);
+  }, [alertId]);
+
+  useEffect(() => {
+    if (!alertId) {
+      setAuditEntries([]);
+      setAuditError(null);
+      setAuditLoading(false);
+      return;
+    }
+
+    let active = true;
+    const controller = new AbortController();
+    setAuditLoading(true);
+    setAuditError(null);
+
+    listAuditLogs(
+      { entity_type: 'alert', entity_id: alertId, limit: 20, offset: 0 },
+      controller.signal,
+    )
+      .then((res) => {
+        if (active) {
+          setAuditEntries(res.audit_logs);
+        }
+      })
+      .catch((err) => {
+        if (active && !isAbortError(err)) {
+          setAuditError(getErrorMessage(err, 'Unable to load review history.'));
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setAuditLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [alertId, auditReloadToken]);
+
+  const trimmedNote = reviewNote.trim();
+  const noteRuneCount = countUnicodeRunes(trimmedNote);
+  const isPending = alert?.status === 'pending';
+
+  const handleChooseDecision = useCallback(
+    (decision: AlertReviewDecision) => {
+      setSubmitError(null);
+      setSubmitSuccess(null);
+      if (!trimmedNote) {
+        setValidationError('A review note is required before confirming or dismissing an alert.');
+        setPendingDecision(null);
+        return;
+      }
+      if (noteRuneCount > MAX_REVIEW_NOTE_CHARS) {
+        setValidationError(`Review note must not exceed ${MAX_REVIEW_NOTE_CHARS} characters.`);
+        setPendingDecision(null);
+        return;
+      }
+      setValidationError(null);
+      setPendingDecision(decision);
+    },
+    [trimmedNote, noteRuneCount],
+  );
+
+  const handleSubmitReview = useCallback(async () => {
+    if (!alert || !pendingDecision || submitting) {
+      return;
+    }
+    if (!trimmedNote || noteRuneCount > MAX_REVIEW_NOTE_CHARS) {
+      setValidationError(
+        !trimmedNote
+          ? 'A review note is required before submitting.'
+          : `Review note must not exceed ${MAX_REVIEW_NOTE_CHARS} characters.`,
+      );
+      setPendingDecision(null);
+      return;
+    }
+
+    setSubmitting(true);
+    setSubmitError(null);
+    setValidationError(null);
+
+    try {
+      const result = await reviewAlert(alert.id, {
+        decision: pendingDecision,
+        note: trimmedNote,
+      });
+      setSubmitSuccess(result);
+      setPendingDecision(null);
+      setReviewNote('');
+      setAuditReloadToken((t) => t + 1);
+      onAlertReviewed?.(alert.id, result);
+    } catch (err) {
+      if (err instanceof PayGuardApiError && err.status === 409) {
+        setSubmitError({
+          code: err.code,
+          message:
+            'This alert was already finalized with a different decision or note. Refreshed to show the latest persisted state.',
+        });
+        setPendingDecision(null);
+        setAuditReloadToken((t) => t + 1);
+        await onRefreshAlert?.(alert.id);
+      } else {
+        setSubmitError({
+          code: err instanceof PayGuardApiError ? err.code : undefined,
+          message: getErrorMessage(err, 'Failed to submit alert review decision.'),
+        });
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  }, [alert, pendingDecision, submitting, trimmedNote, noteRuneCount, onAlertReviewed, onRefreshAlert]);
 
   const riskAssessment = alert?.detection_details?.risk_assessment;
 
@@ -217,7 +384,7 @@ export function AlertDetailsDialog({
       <div className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-[#E2E8F0] bg-white px-6 py-4">
         <div>
           <p className="text-[11px] font-semibold tracking-wider text-[#64748B] uppercase">
-            Alert Investigation · Read-Only
+            {isPending ? 'Alert Investigation · Manual Review' : 'Alert Investigation · Finalized'}
           </p>
           <h1 id="alert-details-title" className="mt-0.5 text-lg font-semibold text-[#0F172A]">
             {alert ? `Alert #${alert.id} — ${formatAlertType(alert.alert_type)}` : 'Alert Details'}
@@ -261,8 +428,9 @@ export function AlertDetailsDialog({
               </h2>
               <p className="mt-1.5 text-sm leading-relaxed text-[#1E293B]">{alert.reason}</p>
               <p className="mt-2 text-xs text-[#64748B]">
-                Alerts identify potential duplicate payments or anomalies for analyst review, not
-                confirmed fraud. Confirmation and dismissal workflows arrive in Day 7.
+                Alerts flag potential duplicate payments or anomalies for analyst review. Confirming
+                an alert records analyst acceptance of the finding; it does not establish legal
+                fraud, block payments, initiate refunds, or alter transaction records.
               </p>
             </div>
 
@@ -289,6 +457,229 @@ export function AlertDetailsDialog({
                 <EvidenceRow label="Updated At" value={formatTimestamp(alert.updated_at)} />
               </dl>
             </div>
+
+            <section
+              aria-labelledby="alert-review-heading"
+              className="rounded-xl border border-[#E2E8F0] bg-white p-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 id="alert-review-heading" className="text-xs font-semibold tracking-wider text-[#64748B] uppercase">
+                  Manual Review Decision
+                </h2>
+                <span className="rounded-md bg-[#F8FAFC] px-2 py-0.5 font-mono text-[11px] text-[#64748B] ring-1 ring-[#E2E8F0]">
+                  Actor: local-reviewer (Simulated MVP)
+                </span>
+              </div>
+
+              {submitSuccess ? (
+                <div
+                  role="status"
+                  className="mt-3 flex items-start gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900"
+                >
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                  <div>
+                    <p className="font-semibold">
+                      Alert #{submitSuccess.alert_id} marked as{' '}
+                      {formatAlertStatus(submitSuccess.status)}
+                      {submitSuccess.replayed ? ' (idempotent replay)' : ''}
+                    </p>
+                    <p className="mt-0.5 text-emerald-800">
+                      Committed atomically at {formatTimestamp(submitSuccess.reviewed_at)} by{' '}
+                      <code className="font-mono">{submitSuccess.actor}</code>.
+                    </p>
+                  </div>
+                </div>
+              ) : null}
+
+              {submitError ? (
+                <div
+                  role="alert"
+                  className="mt-3 flex items-start gap-2.5 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900"
+                >
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" aria-hidden="true" />
+                  <div>
+                    <p className="font-semibold">
+                      Review could not be completed{submitError.code ? ` (${submitError.code})` : ''}
+                    </p>
+                    <p className="mt-0.5">{submitError.message}</p>
+                  </div>
+                </div>
+              ) : null}
+
+              {isPending ? (
+                <div className="mt-3 space-y-3">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="review-note-input" className="block text-xs font-medium text-[#1E293B]">
+                        Review Justification Note <span className="text-rose-600">*</span>
+                      </label>
+                      <span
+                        className={`tabular-nums text-[11px] ${
+                          noteRuneCount > MAX_REVIEW_NOTE_CHARS ? 'font-semibold text-rose-600' : 'text-[#64748B]'
+                        }`}
+                      >
+                        {noteRuneCount}/{MAX_REVIEW_NOTE_CHARS}
+                      </span>
+                    </div>
+                    <textarea
+                      id="review-note-input"
+                      rows={3}
+                      value={reviewNote}
+                      disabled={submitting}
+                      onChange={(e) => {
+                        setReviewNote(e.target.value);
+                        setValidationError(null);
+                      }}
+                      placeholder="Document invoice verification, ERP checks, or vendor confirmation details…"
+                      className="mt-1.5 w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-sm text-[#1E293B] placeholder:text-[#64748B] focus:border-[#0D9488] focus:bg-white focus:outline-none disabled:opacity-60"
+                    />
+                    {validationError ? (
+                      <p role="alert" className="mt-1 text-xs font-medium text-rose-600">
+                        {validationError}
+                      </p>
+                    ) : null}
+                  </div>
+
+                  {pendingDecision ? (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 text-xs text-slate-900">
+                      <p className="font-semibold text-[#0F172A]">
+                        Confirm Final Review Submission
+                      </p>
+                      <dl className="mt-2 space-y-1.5">
+                        <div className="flex flex-wrap gap-2">
+                          <dt className="font-medium text-[#64748B]">Alert ID:</dt>
+                          <dd className="tabular-nums font-semibold text-[#0F172A]">#{alert.id}</dd>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <dt className="font-medium text-[#64748B]">Selected Decision:</dt>
+                          <dd className="font-semibold text-[#0F172A]">
+                            {pendingDecision === 'confirmed' ? 'Confirm Alert' : 'Dismiss Alert'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="font-medium text-[#64748B]">Review Note:</dt>
+                          <dd className="mt-0.5 rounded border border-amber-200/80 bg-white px-2.5 py-1.5 text-[#1E293B] whitespace-pre-wrap">
+                            {trimmedNote}
+                          </dd>
+                        </div>
+                      </dl>
+                      <p className="mt-2.5 text-[11px] text-amber-900">
+                        Finality notice: Review decisions are final in this MVP. Once submitted,
+                        this alert cannot be reopened or edited.
+                      </p>
+                      <div className="mt-3 flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={submitting}
+                          onClick={handleSubmitReview}
+                          className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-[#0D9488] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors duration-150 hover:bg-teal-700 disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          <span>{submitting ? 'Submitting decision…' : 'Submit Decision'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={submitting}
+                          onClick={() => setPendingDecision(null)}
+                          className="inline-flex min-h-9 items-center rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-[#1E293B] hover:bg-slate-50 disabled:opacity-60"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <p className="text-[11px] text-[#64748B]">
+                        Decisions are final in this MVP and logged atomically in the audit trail.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={submitting}
+                          onClick={() => handleChooseDecision('dismissed')}
+                          className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-1.5 text-xs font-semibold text-rose-800 transition-colors duration-150 hover:bg-rose-100 disabled:opacity-60"
+                        >
+                          <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Dismiss Alert</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={submitting}
+                          onClick={() => handleChooseDecision('confirmed')}
+                          className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-[#0D9488] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors duration-150 hover:bg-teal-700 disabled:opacity-60"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Confirm Alert</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="mt-3 flex items-start gap-2.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs text-[#1E293B]">
+                  <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#64748B]" aria-hidden="true" />
+                  <div>
+                    <p className="font-semibold text-[#0F172A]">
+                      Decision finalized: {formatAlertStatus(alert.status)}
+                    </p>
+                    <p className="mt-0.5 text-[#64748B]">
+                      Confirmed and dismissed alerts are terminal in this MVP. Reopening or editing
+                      completed review notes is disabled.
+                    </p>
+                  </div>
+                </div>
+              )}
+            </section>
+
+            <section aria-labelledby="review-history-heading">
+              <div className="flex items-center gap-1.5">
+                <History className="h-4 w-4 text-[#0D9488]" aria-hidden="true" />
+                <h2 id="review-history-heading" className="text-xs font-semibold tracking-wider text-[#64748B] uppercase">
+                  Review Audit History
+                </h2>
+              </div>
+
+              {auditLoading ? (
+                <p className="mt-2 text-xs text-[#64748B]">Loading review history…</p>
+              ) : auditError ? (
+                <div className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900">
+                  {auditError}
+                </div>
+              ) : auditEntries.length === 0 ? (
+                <p className="mt-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2.5 text-xs text-[#64748B]">
+                  No review audit entries recorded for this alert yet.
+                </p>
+              ) : (
+                <ul className="mt-2 space-y-2">
+                  {auditEntries.map((entry) => (
+                    <li
+                      key={entry.id}
+                      className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-[#0F172A]">
+                            {entry.previous_status
+                              ? `${formatAlertStatus(entry.previous_status)} → ${formatAlertStatus(entry.new_status ?? '')}`
+                              : entry.action}
+                          </span>
+                          {entry.new_status ? <StatusBadge status={entry.new_status} kind="alert" /> : null}
+                        </div>
+                        <span className="tabular-nums text-[#64748B]">
+                          {formatTimestamp(entry.created_at)}
+                        </span>
+                      </div>
+                      <p className="mt-1.5 text-sm text-[#1E293B] whitespace-pre-wrap">
+                        {entry.note || entry.details}
+                      </p>
+                      <p className="mt-1.5 text-[11px] text-[#64748B]">
+                        Reviewer: <code className="font-mono text-[#0F172A]">{entry.actor}</code>{' '}
+                        (simulated local reviewer) · Audit Log #{entry.id}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
 
             <div>
               <h2 className="text-xs font-semibold tracking-wider text-[#64748B] uppercase">

@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  exportAlertsCsv,
   getDashboardSummary,
   importTransactionsCsv,
+  listAuditLogs,
   PayGuardApiError,
+  reviewAlert,
 } from './client';
 
 describe('API client', () => {
@@ -103,5 +106,74 @@ describe('API client', () => {
     expect(init?.method).toBe('POST');
     expect(init?.body).toBeInstanceOf(FormData);
     expect(init?.headers).toBeUndefined();
+  });
+
+  it('posts alert review payloads and lists audit logs', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            alert_id: 12,
+            previous_status: 'pending',
+            status: 'confirmed',
+            actor: 'local-reviewer',
+            note: 'Verified',
+            reviewed_at: '2026-12-20T10:00:00Z',
+            replayed: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ audit_logs: [], limit: 20, offset: 0, total: 0 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const reviewRes = await reviewAlert(12, { decision: 'confirmed', note: 'Verified' });
+    expect(reviewRes.status).toBe('confirmed');
+    expect(fetchSpy.mock.calls[0]![0]).toBe('/api/v1/alerts/12/review');
+
+    const auditRes = await listAuditLogs({ entity_type: 'alert', entity_id: 12, limit: 20, offset: 0 });
+    expect(auditRes.audit_logs).toEqual([]);
+    expect(fetchSpy.mock.calls[1]![0]).toBe(
+      '/api/v1/audit-logs?limit=20&offset=0&entity_type=alert&entity_id=12',
+    );
+  });
+
+  it('downloads filtered CSV exports and parses 422 JSON errors', async () => {
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response('Alert ID,Alert Type\n12,exact_duplicate\n', {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="payguard-alerts-report.csv"',
+            'X-Export-Row-Count': '1',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 'EXPORT_ROW_LIMIT_EXCEEDED',
+              message: 'Matching alerts exceed the maximum CSV export limit of 10000 records.',
+            },
+          }),
+          { status: 422, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const csvRes = await exportAlertsCsv({ status: 'confirmed', search: 'TXN' });
+    expect(csvRes.filename).toBe('payguard-alerts-report.csv');
+    expect(csvRes.rowCount).toBe(1);
+
+    await expect(exportAlertsCsv({})).rejects.toMatchObject({
+      status: 422,
+      code: 'EXPORT_ROW_LIMIT_EXCEEDED',
+    });
   });
 });

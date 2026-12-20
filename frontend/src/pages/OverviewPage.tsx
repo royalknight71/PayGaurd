@@ -4,11 +4,13 @@ import {
   Activity,
   AlertTriangle,
   ArrowRight,
+  CheckCircle2,
   Clock,
   Database,
   FileSpreadsheet,
   ShieldAlert,
   Upload,
+  XCircle,
 } from 'lucide-react';
 import {
   Bar,
@@ -386,6 +388,69 @@ export function OverviewPage() {
               accent="red"
               emphasized
             />
+          </section>
+
+          <section
+            aria-label="Alert review progress"
+            className="rounded-xl border border-[#E2E8F0] bg-white p-4 sm:p-5"
+          >
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-[#1E293B]">Review Queue Status</h2>
+                <p className="text-xs text-[#64748B]">
+                  Database-backed review counts. Dismissed alerts do not represent confirmed fraud or
+                  recovered funds.
+                </p>
+              </div>
+              <Link
+                to="/audit-logs"
+                className="inline-flex items-center gap-1 text-xs font-semibold text-[#0D9488] hover:text-teal-800"
+              >
+                <span>View audit trail</span>
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </Link>
+            </div>
+
+            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="flex items-center justify-between rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3.5 py-2.5">
+                <div className="flex items-center gap-2">
+                  <Clock className="h-4 w-4 text-amber-600" aria-hidden="true" />
+                  <div>
+                    <p className="text-xs font-medium text-[#1E293B]">Pending Review</p>
+                    <p className="text-[11px] text-[#64748B]">Awaiting analyst decision</p>
+                  </div>
+                </div>
+                <span className="tabular-nums text-lg font-semibold text-[#0F172A]">
+                  {data.summary.pending_alerts.toLocaleString('en-IN')}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50/50 px-3.5 py-2.5">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+                  <div>
+                    <p className="text-xs font-medium text-[#1E293B]">Confirmed Findings</p>
+                    <p className="text-[11px] text-[#64748B]">Accepted after review</p>
+                  </div>
+                </div>
+                <span className="tabular-nums text-lg font-semibold text-emerald-800">
+                  {data.summary.confirmed_alerts.toLocaleString('en-IN')}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg border border-rose-200 bg-rose-50/50 px-3.5 py-2.5">
+                <div className="flex items-center gap-2">
+                  <XCircle className="h-4 w-4 text-rose-700" aria-hidden="true" />
+                  <div>
+                    <p className="text-xs font-medium text-[#1E293B]">Dismissed Alerts</p>
+                    <p className="text-[11px] text-[#64748B]">Cleared after investigation</p>
+                  </div>
+                </div>
+                <span className="tabular-nums text-lg font-semibold text-rose-800">
+                  {data.summary.dismissed_alerts.toLocaleString('en-IN')}
+                </span>
+              </div>
+            </div>
           </section>
 
           <section aria-label="Alert distributions" className="grid grid-cols-1 gap-4 lg:grid-cols-2">

@@ -16,8 +16,11 @@ type Store interface {
 	PersistDuplicateAlerts(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error)
 	PersistAnomalyAlerts(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error)
 	ListAlerts(ctx context.Context, query AlertListQuery) (AlertListResult, error)
+	ListAlertsForExport(ctx context.Context, query AlertListQuery, maxRows int) ([]Alert, error)
 	GetAlertByID(ctx context.Context, alertID int64) (Alert, error)
 	GetDashboardSummary(ctx context.Context) (DashboardSummary, error)
+	ReviewAlert(ctx context.Context, alertID int64, actor, decision, note string) (AlertReviewResult, error)
+	ListAuditLogs(ctx context.Context, query AuditLogListQuery) (AuditLogListResult, error)
 }
 
 var (
@@ -41,6 +44,27 @@ var (
 
 	// ErrAlertNotFound is returned when an alert ID does not exist.
 	ErrAlertNotFound = errors.New("alert not found")
+
+	// ErrInvalidAlertID indicates a non-positive alert identifier.
+	ErrInvalidAlertID = errors.New("alert id must be a positive integer")
+
+	// ErrInvalidReviewDecision indicates a review decision other than confirmed or dismissed.
+	ErrInvalidReviewDecision = errors.New("review decision must be confirmed or dismissed")
+
+	// ErrInvalidReviewNote indicates an empty, control-char-contaminated, or >500-rune review note.
+	ErrInvalidReviewNote = errors.New("review note must be non-empty and at most 500 characters")
+
+	// ErrReviewConflict indicates an invalid transition or conflicting retry against a reviewed alert.
+	ErrReviewConflict = errors.New("alert has already been reviewed with a different decision or note")
+
+	// ErrInvalidEntityType indicates an unsupported audit_logs entity_type filter.
+	ErrInvalidEntityType = errors.New("unsupported entity_type filter")
+
+	// ErrInvalidEntityID indicates a non-positive audit_logs entity_id filter.
+	ErrInvalidEntityID = errors.New("entity_id must be a positive integer")
+
+	// ErrExportLimitExceeded indicates a CSV export matching more than MaxAlertExportRows records.
+	ErrExportLimitExceeded = errors.New("matching alerts exceed maximum CSV export limit")
 )
 
 // Service orchestrates transaction loading, exact/fuzzy/anomaly detection, risk scoring, and persistence.
@@ -455,6 +479,23 @@ func (s *Service) RunAnomalyDetection(ctx context.Context) (AnomalyDetectionSumm
 	}, nil
 }
 
+func validateAlertFilters(query *AlertListQuery) error {
+	if query.AlertType != "" && !IsValidAlertType(query.AlertType) {
+		return ErrInvalidAlertType
+	}
+	if query.Severity != "" && !IsValidSeverity(query.Severity) {
+		return ErrInvalidSeverity
+	}
+	if query.Status != "" && !IsValidAlertStatus(query.Status) {
+		return ErrInvalidAlertStatus
+	}
+	query.Search = strings.TrimSpace(query.Search)
+	if utf8.RuneCountInString(query.Search) > MaxAlertSearchQueryLen {
+		return ErrInvalidSearch
+	}
+	return nil
+}
+
 // ListAlerts validates pagination/filter parameters and fetches bounded persisted alerts.
 func (s *Service) ListAlerts(ctx context.Context, query AlertListQuery) (AlertListResult, error) {
 	if query.Limit == 0 {
@@ -466,18 +507,8 @@ func (s *Service) ListAlerts(ctx context.Context, query AlertListQuery) (AlertLi
 	if query.Offset < 0 {
 		return AlertListResult{}, ErrInvalidOffset
 	}
-	if query.AlertType != "" && !IsValidAlertType(query.AlertType) {
-		return AlertListResult{}, ErrInvalidAlertType
-	}
-	if query.Severity != "" && !IsValidSeverity(query.Severity) {
-		return AlertListResult{}, ErrInvalidSeverity
-	}
-	if query.Status != "" && !IsValidAlertStatus(query.Status) {
-		return AlertListResult{}, ErrInvalidAlertStatus
-	}
-	query.Search = strings.TrimSpace(query.Search)
-	if utf8.RuneCountInString(query.Search) > MaxAlertSearchQueryLen {
-		return AlertListResult{}, ErrInvalidSearch
+	if err := validateAlertFilters(&query); err != nil {
+		return AlertListResult{}, err
 	}
 
 	result, err := s.store.ListAlerts(ctx, query)
@@ -490,6 +521,109 @@ func (s *Service) ListAlerts(ctx context.Context, query AlertListQuery) (AlertLi
 	}
 	if result.Alerts == nil {
 		result.Alerts = []Alert{}
+	}
+	return result, nil
+}
+
+// ExportAlertsCSV validates alert filters, loads up to MaxAlertExportRows + 1 alerts,
+// rejects oversized exports before partial serialization, and returns formula-safe CSV bytes.
+func (s *Service) ExportAlertsCSV(ctx context.Context, query AlertListQuery) ([]byte, int, error) {
+	if err := validateAlertFilters(&query); err != nil {
+		return nil, 0, err
+	}
+
+	alerts, err := s.store.ListAlertsForExport(ctx, query, MaxAlertExportRows)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "failed to query alerts for csv export",
+			slog.String("error_category", "query_error"),
+			slog.String("error", err.Error()),
+		)
+		return nil, 0, err
+	}
+	if len(alerts) > MaxAlertExportRows {
+		return nil, 0, ErrExportLimitExceeded
+	}
+
+	csvBytes, err := EncodeAlertsCSV(alerts)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "failed to encode alerts csv",
+			slog.String("error_category", "encoding_error"),
+			slog.String("error", err.Error()),
+		)
+		return nil, 0, err
+	}
+	return csvBytes, len(alerts), nil
+}
+
+// ReviewAlert validates the manual review decision and note, then atomically transitions
+// a pending alert and records an append-only audit log entry using the simulated local reviewer actor.
+func (s *Service) ReviewAlert(ctx context.Context, alertID int64, decision, note string) (AlertReviewResult, error) {
+	if alertID <= 0 {
+		return AlertReviewResult{}, ErrInvalidAlertID
+	}
+
+	normalizedDecision, err := NormalizeReviewDecision(decision)
+	if err != nil {
+		return AlertReviewResult{}, err
+	}
+
+	normalizedNote, err := NormalizeReviewNote(note)
+	if err != nil {
+		return AlertReviewResult{}, err
+	}
+
+	result, err := s.store.ReviewAlert(ctx, alertID, LocalReviewerActor, normalizedDecision, normalizedNote)
+	if err != nil {
+		if !errors.Is(err, ErrAlertNotFound) && !errors.Is(err, ErrReviewConflict) {
+			s.logger.ErrorContext(ctx, "failed to review alert",
+				slog.Int64("alert_id", alertID),
+				slog.String("error_category", "persistence_error"),
+				slog.String("error", err.Error()),
+			)
+		}
+		return AlertReviewResult{}, err
+	}
+
+	s.logger.InfoContext(ctx, "alert review processed",
+		slog.Int64("alert_id", result.AlertID),
+		slog.String("previous_status", result.PreviousStatus),
+		slog.String("status", result.Status),
+		slog.String("actor", result.Actor),
+		slog.Bool("replayed", result.Replayed),
+	)
+
+	return result, nil
+}
+
+// ListAuditLogs validates pagination and filter inputs and returns read-only audit trail entries.
+func (s *Service) ListAuditLogs(ctx context.Context, query AuditLogListQuery) (AuditLogListResult, error) {
+	if query.Limit == 0 {
+		query.Limit = DefaultAuditLogListLimit
+	}
+	if query.Limit < 1 || query.Limit > MaxAuditLogListLimit {
+		return AuditLogListResult{}, ErrInvalidLimit
+	}
+	if query.Offset < 0 {
+		return AuditLogListResult{}, ErrInvalidOffset
+	}
+	query.EntityType = strings.TrimSpace(query.EntityType)
+	if query.EntityType != "" && !IsValidAuditEntityType(query.EntityType) {
+		return AuditLogListResult{}, ErrInvalidEntityType
+	}
+	if query.EntityID != nil && *query.EntityID <= 0 {
+		return AuditLogListResult{}, ErrInvalidEntityID
+	}
+
+	result, err := s.store.ListAuditLogs(ctx, query)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "failed to list audit logs",
+			slog.String("error_category", "query_error"),
+			slog.String("error", err.Error()),
+		)
+		return AuditLogListResult{}, err
+	}
+	if result.AuditLogs == nil {
+		result.AuditLogs = []AuditLogEntry{}
 	}
 	return result, nil
 }

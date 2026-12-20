@@ -169,12 +169,12 @@ Records chronological review actions and key application events.
 | `id` | `BIGINT` | `GENERATED ALWAYS AS IDENTITY PRIMARY KEY` | Internal log ID. |
 | `entity_type` | `VARCHAR(64)` | `NOT NULL`, `CHECK (btrim(entity_type) <> '')` | Target entity category (e.g., `'alert'`, `'ingestion_batch'`). |
 | `entity_id` | `BIGINT` | `NOT NULL`, `CHECK (entity_id > 0)` | Internal ID of the target entity. |
-| `action` | `VARCHAR(64)` | `NOT NULL`, `CHECK (btrim(action) <> '')` | Action performed (e.g., `'alert_confirmed'`, `'alert_dismissed'`). |
-| `actor` | `VARCHAR(128)` | `NOT NULL DEFAULT 'system'`, `CHECK (btrim(actor) <> '')` | Reviewer label or `'system'` (MVP has no full auth/RBAC). |
-| `details` | `TEXT` | `NOT NULL DEFAULT ''` | Human-readable summary or reviewer justification note. |
-| `created_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()` | Event timestamp. |
+| `action` | `VARCHAR(64)` | `NOT NULL`, `CHECK (btrim(action) <> '')` | Action performed (e.g., `'alert_review'`). |
+| `actor` | `VARCHAR(128)` | `NOT NULL DEFAULT 'system'`, `CHECK (btrim(actor) <> '')` | Simulated reviewer label (`'local-reviewer'`) or `'system'` (MVP has no auth/RBAC). |
+| `details` | `TEXT` | `NOT NULL DEFAULT ''` | JSON-serialized review metadata (`previous_status`, `new_status`, `note`) stored cleanly inside the existing `TEXT` column without requiring a migration. |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()` | Event timestamp matching the alert review transaction. |
 
-- **Append-Only Policy Note:** `audit_logs` is designed as append-only through the **application workflow** (application services will only `INSERT` into `audit_logs` and never `UPDATE` or `DELETE`). Database-level immutability triggers or separate PostgreSQL role permissions are not enforced on Day 1.
+- **Append-Only Policy Note:** `audit_logs` is append-only through the **application workflow** (Day 7 services only `INSERT` into `audit_logs` inside the same `READ COMMITTED` transaction as `UPDATE alerts ... FOR UPDATE`, and no `UPDATE`/`DELETE` endpoints exist). Database-level immutability triggers or cryptographic tamper-proofing are not enforced in this MVP.
 
 ---
 

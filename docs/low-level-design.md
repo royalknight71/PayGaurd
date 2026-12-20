@@ -31,13 +31,13 @@ Interfaces in Go are defined **at the consumer only when needed** for decoupling
 | `internal/http/response` | Provides `JSON(w, status, data)` and `Error(w, status, code, message)` helpers. |
 | `internal/http/handlers` | Implements `Health`, `Ready`, `IngestionHandler`, and `DetectionHandler` (`RunExactDetection`, `RunFuzzyDetection`, `RunAnomalyDetection` with `25s` timeout, and `ListAlerts` with `5s` timeout and query validation). |
 
-### Planned for Day 7 (Documented Only — Not Implemented Yet)
+### Implemented in Day 7
 
-| Planned Module | Phase | Responsibility |
+| Module | Phase | Responsibility |
 |---|---|---|
-| **Manual Review** | Day 7 | Validate state transitions (`pending` -> `confirmed` or `dismissed`), update alert status and `updated_at`, and block invalid transitions. |
-| **Audit Logging** | Day 7 | Insert append-only `audit_logs` records inside the same database transaction as ingestion completions or alert reviews. |
-| **Reporting** | Day 7 | Aggregate exposure totals, alert counts by severity/status, and stream downloadable CSV/JSON audit reports. |
+| **Manual Review (`internal/detection/review.go`, `repository.go`, `service.go`)** | Day 7 | Validate terminal transitions (`pending` -> `confirmed` / `dismissed`), require 1..500-rune justification notes, lock rows via `SELECT ... FOR UPDATE`, handle idempotent replays and `409` conflicts, and preserve immutable evidence/risk scores. |
+| **Transactional Audit Logging (`audit_logs`)** | Day 7 | Insert append-only `audit_logs` records (`actor = "local-reviewer"`, JSON `details`) inside the same PostgreSQL transaction as `UPDATE alerts`, plus read-only paginated `GET /api/v1/audit-logs`. |
+| **Reporting (`GET /api/v1/reports/alerts.csv`, `GET /api/v1/dashboard/summary`)** | Day 7 | Expose database-backed `pending_alerts`, `confirmed_alerts`, and `dismissed_alerts` counts, and generate formula-injection-safe `encoding/csv` alert exports capped at `10,000` rows. |
 
 ---
 

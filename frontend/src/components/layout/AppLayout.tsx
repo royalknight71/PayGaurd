@@ -9,6 +9,7 @@ const ROUTE_TITLES: Record<string, string> = {
   '/transactions': 'Transactions',
   '/detection': 'Detection Center',
   '/alerts': 'Alerts',
+  '/audit-logs': 'Audit Trail',
 };
 
 export interface AppLayoutProps {

@@ -15,7 +15,9 @@ describe('OverviewPage', () => {
       total_transactions: 35,
       total_ingestion_batches: 4,
       total_alerts: 6,
-      pending_alerts: 5,
+      pending_alerts: 3,
+      confirmed_alerts: 2,
+      dismissed_alerts: 1,
       high_and_critical_alerts: 3,
       alerts_by_type: { exact_duplicate: 2, near_duplicate: 2, rule_anomaly: 2 },
       alerts_by_severity: { low: 0, medium: 3, high: 2, critical: 1 },
@@ -46,6 +48,8 @@ describe('OverviewPage', () => {
     });
     expect(screen.getByText('Total Transactions')).toBeInTheDocument();
     expect(screen.getByText('High & Critical')).toBeInTheDocument();
+    expect(screen.getByText('Confirmed Findings')).toBeInTheDocument();
+    expect(screen.getByText('Dismissed Alerts')).toBeInTheDocument();
   });
 
   it('renders error state instead of fabricated zeros when backend fails, and supports retry', async () => {
@@ -57,6 +61,8 @@ describe('OverviewPage', () => {
         total_ingestion_batches: 1,
         total_alerts: 0,
         pending_alerts: 0,
+        confirmed_alerts: 0,
+        dismissed_alerts: 0,
         high_and_critical_alerts: 0,
         alerts_by_type: { exact_duplicate: 0, near_duplicate: 0, rule_anomaly: 0 },
         alerts_by_severity: { low: 0, medium: 0, high: 0, critical: 0 },

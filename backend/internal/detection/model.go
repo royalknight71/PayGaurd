@@ -44,6 +44,18 @@ const (
 	// MaxAlertSearchQueryLen bounds the optional search parameter on GET /api/v1/alerts.
 	MaxAlertSearchQueryLen = 128
 
+	// DefaultAuditLogListLimit is the default page size for GET /api/v1/audit-logs.
+	DefaultAuditLogListLimit = 20
+
+	// MaxAuditLogListLimit is the maximum allowed page size for GET /api/v1/audit-logs.
+	MaxAuditLogListLimit = 100
+
+	// MaxReviewNoteLength bounds the manual alert review justification note in Unicode code points.
+	MaxReviewNoteLength = 500
+
+	// MaxAlertExportRows bounds the maximum number of alerts returned in a single CSV export.
+	MaxAlertExportRows = 10000
+
 	// MaxAnomalyCandidatesPerRun bounds the number of single-transaction anomaly alerts generated per run.
 	MaxAnomalyCandidatesPerRun = 10000
 
@@ -102,6 +114,12 @@ const (
 	AlertStatusConfirmed = "confirmed"
 	AlertStatusDismissed = "dismissed"
 
+	// LocalReviewerActor is the fixed simulated actor recorded for Day 7 MVP reviews (no authentication).
+	LocalReviewerActor            = "local-reviewer"
+	AuditEntityTypeAlert          = "alert"
+	AuditEntityTypeIngestionBatch = "ingestion_batch"
+	AuditActionAlertReview        = "alert_review"
+
 	DetectionStatusCompleted      = "completed"
 	ExactMatchAlgorithmName       = "hashmap_exact_match"
 	FuzzyMatchAlgorithmName       = "levenshtein_fuzzy_match"
@@ -149,6 +167,14 @@ const (
 	ErrCodeAlertNotFound                 = "ALERT_NOT_FOUND"
 	ErrCodeInvalidLimit                  = "INVALID_LIMIT"
 	ErrCodeInvalidOffset                 = "INVALID_OFFSET"
+	ErrCodeInvalidReviewDecision         = "INVALID_REVIEW_DECISION"
+	ErrCodeInvalidReviewNote             = "INVALID_REVIEW_NOTE"
+	ErrCodeReviewConflict                = "REVIEW_CONFLICT"
+	ErrCodeInvalidEntityType             = "INVALID_ENTITY_TYPE"
+	ErrCodeInvalidEntityID               = "INVALID_ENTITY_ID"
+	ErrCodeExportLimitExceeded           = "EXPORT_ROW_LIMIT_EXCEEDED"
+	ErrCodeInvalidJSON                   = "INVALID_JSON"
+	ErrCodeRequestTooLarge               = "REQUEST_TOO_LARGE"
 )
 
 // LimitError represents a rejection caused by exceeding Day 3 bounded detection safety limits.
@@ -551,9 +577,75 @@ type DashboardSummary struct {
 	TotalIngestionBatches int64               `json:"total_ingestion_batches"`
 	TotalAlerts           int64               `json:"total_alerts"`
 	PendingAlerts         int64               `json:"pending_alerts"`
+	ConfirmedAlerts       int64               `json:"confirmed_alerts"`
+	DismissedAlerts       int64               `json:"dismissed_alerts"`
 	HighAndCriticalAlerts int64               `json:"high_and_critical_alerts"`
 	AlertsByType          AlertTypeCounts     `json:"alerts_by_type"`
 	AlertsBySeverity      AlertSeverityCounts `json:"alerts_by_severity"`
+}
+
+// AlertReviewRequest captures the JSON payload accepted by POST /api/v1/alerts/{id}/review.
+type AlertReviewRequest struct {
+	Decision string `json:"decision"`
+	Note     string `json:"note"`
+}
+
+// ReviewAuditDetails holds structured JSON metadata stored inside audit_logs.details for alert reviews.
+type ReviewAuditDetails struct {
+	PreviousStatus string `json:"previous_status"`
+	NewStatus      string `json:"new_status"`
+	Note           string `json:"note"`
+}
+
+// AlertReviewResult is returned by POST /api/v1/alerts/{id}/review on completion or idempotent replay.
+type AlertReviewResult struct {
+	AlertID        int64     `json:"alert_id"`
+	PreviousStatus string    `json:"previous_status"`
+	Status         string    `json:"status"`
+	Actor          string    `json:"actor"`
+	Note           string    `json:"note"`
+	ReviewedAt     time.Time `json:"reviewed_at"`
+	Replayed       bool      `json:"replayed"`
+}
+
+// AuditLogEntry represents a read-only audit trail row returned by GET /api/v1/audit-logs.
+type AuditLogEntry struct {
+	ID             int64     `json:"id"`
+	EntityType     string    `json:"entity_type"`
+	EntityID       int64     `json:"entity_id"`
+	Action         string    `json:"action"`
+	Actor          string    `json:"actor"`
+	PreviousStatus string    `json:"previous_status,omitempty"`
+	NewStatus      string    `json:"new_status,omitempty"`
+	Note           string    `json:"note,omitempty"`
+	Details        string    `json:"details"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+// AuditLogListQuery defines validated pagination and filter parameters for GET /api/v1/audit-logs.
+type AuditLogListQuery struct {
+	Limit      int
+	Offset     int
+	EntityType string
+	EntityID   *int64
+}
+
+// AuditLogListResult is the bounded response payload for GET /api/v1/audit-logs.
+type AuditLogListResult struct {
+	AuditLogs []AuditLogEntry `json:"audit_logs"`
+	Limit     int             `json:"limit"`
+	Offset    int             `json:"offset"`
+	Total     int64           `json:"total"`
+}
+
+// IsValidAuditEntityType checks whether t is a supported audit_logs entity_type filter value.
+func IsValidAuditEntityType(t string) bool {
+	switch t {
+	case AuditEntityTypeAlert, AuditEntityTypeIngestionBatch:
+		return true
+	default:
+		return false
+	}
 }
 
 // IsValidAlertType checks whether t is one of the allowed PostgreSQL alert_type enum values.

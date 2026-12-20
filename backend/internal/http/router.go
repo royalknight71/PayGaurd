@@ -31,6 +31,9 @@ func NewRouter(logger *slog.Logger, pinger handlers.Pinger, ingestionSvc handler
 	mux.HandleFunc("POST /api/v1/detection/anomalies", detectionHandler.RunAnomalyDetection)
 	mux.HandleFunc("GET /api/v1/alerts", detectionHandler.ListAlerts)
 	mux.HandleFunc("GET /api/v1/alerts/{id}", detectionHandler.GetAlert)
+	mux.HandleFunc("POST /api/v1/alerts/{id}/review", detectionHandler.ReviewAlert)
+	mux.HandleFunc("GET /api/v1/audit-logs", detectionHandler.ListAuditLogs)
+	mux.HandleFunc("GET /api/v1/reports/alerts.csv", detectionHandler.ExportAlertsCSV)
 
 	var handler http.Handler = mux
 	handler = middleware.Recover(logger)(handler)

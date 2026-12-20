@@ -1584,3 +1584,245 @@ func TestPostgresIntegration_DashboardSummaryAndAlertFilters(t *testing.T) {
 		t.Fatalf("expected ErrAlertNotFound, got %v", err)
 	}
 }
+
+func TestPostgresIntegration_AlertReviewAuditIdempotencyAndConcurrency(t *testing.T) {
+	pool, _, svc, ingSvc := setupDetectionIntegrationDB(t)
+	ctx := context.Background()
+
+	csvData := testCSVHeader +
+		"TXN-REV-1,V-REV-1,Alpha Services,INV-5001,15000.00,INR,2026-12-10T10:00:00Z\n" +
+		"TXN-REV-2,V-REV-1,Alpha Services,INV-5001,15000.00,INR,2026-12-10T10:15:00Z\n" +
+		"TXN-REV-3,V-REV-2,Beta Supplies,INV-6001,22000.00,INR,2026-12-11T09:00:00Z\n" +
+		"TXN-REV-4,V-REV-2,Beta Supplies,INV-6007,22000.00,INR,2026-12-11T10:00:00Z\n" +
+		"TXN-REV-5,V-REV-3,Gamma Logistics,INV-7001,9000.00,INR,2026-12-12T09:00:00Z\n" +
+		"TXN-REV-6,V-REV-3,Gamma Logistics,INV-7001,9000.00,INR,2026-12-12T09:05:00Z\n"
+
+	if _, err := ingSvc.ImportCSV(ctx, "review_seed.csv", []byte(csvData)); err != nil {
+		t.Fatalf("seed CSV failed: %v", err)
+	}
+	if _, err := svc.RunExactDuplicateDetection(ctx); err != nil {
+		t.Fatalf("exact detection failed: %v", err)
+	}
+	if _, err := svc.RunFuzzyDuplicateDetection(ctx); err != nil {
+		t.Fatalf("fuzzy detection failed: %v", err)
+	}
+
+	listed, err := svc.ListAlerts(ctx, AlertListQuery{Limit: 10, Offset: 0})
+	if err != nil {
+		t.Fatalf("ListAlerts failed: %v", err)
+	}
+	if len(listed.Alerts) != 3 {
+		t.Fatalf("expected 3 seeded alerts, got %d", len(listed.Alerts))
+	}
+
+	// Map alerts deterministically by type/transaction.
+	var exactAlpha, exactGamma, fuzzyBeta Alert
+	for _, a := range listed.Alerts {
+		switch {
+		case a.AlertType == AlertTypeExactDuplicate && a.ExternalTransactionID == "TXN-REV-1":
+			exactAlpha = a
+		case a.AlertType == AlertTypeExactDuplicate && a.ExternalTransactionID == "TXN-REV-5":
+			exactGamma = a
+		case a.AlertType == AlertTypeNearDuplicate:
+			fuzzyBeta = a
+		}
+	}
+	if exactAlpha.ID == 0 || exactGamma.ID == 0 || fuzzyBeta.ID == 0 {
+		t.Fatalf("failed to locate seeded alerts: %+v", listed.Alerts)
+	}
+
+	// 1. Pending -> Confirmed preserves evidence, risk score, severity, created_at, and creates 1 audit log.
+	confirmRes, err := svc.ReviewAlert(ctx, exactAlpha.ID, AlertStatusConfirmed, "Matched ERP voucher #402.")
+	if err != nil {
+		t.Fatalf("confirm review failed: %v", err)
+	}
+	if confirmRes.PreviousStatus != AlertStatusPending || confirmRes.Status != AlertStatusConfirmed || confirmRes.Replayed || confirmRes.Actor != LocalReviewerActor {
+		t.Fatalf("unexpected confirm response: %+v", confirmRes)
+	}
+
+	afterConfirm, err := svc.GetAlert(ctx, exactAlpha.ID)
+	if err != nil {
+		t.Fatalf("GetAlert after confirm failed: %v", err)
+	}
+	if afterConfirm.Status != AlertStatusConfirmed ||
+		afterConfirm.RiskScore != exactAlpha.RiskScore ||
+		afterConfirm.Severity != exactAlpha.Severity ||
+		string(afterConfirm.DetectionDetails) != string(exactAlpha.DetectionDetails) ||
+		!afterConfirm.CreatedAt.Equal(exactAlpha.CreatedAt) {
+		t.Fatalf("review altered immutable alert fields: before=%+v after=%+v", exactAlpha, afterConfirm)
+	}
+
+	// 2. Identical replay returns replayed=true, preserves timestamp, and does not insert a second audit log.
+	replayRes, err := svc.ReviewAlert(ctx, exactAlpha.ID, AlertStatusConfirmed, "  Matched ERP voucher #402.  ")
+	if err != nil {
+		t.Fatalf("idempotent replay failed: %v", err)
+	}
+	if !replayRes.Replayed || !replayRes.ReviewedAt.Equal(confirmRes.ReviewedAt) || replayRes.Status != AlertStatusConfirmed {
+		t.Fatalf("unexpected replay response: %+v (original %+v)", replayRes, confirmRes)
+	}
+
+	// 3. Conflicting decision or modified note returns ErrReviewConflict (409).
+	if _, err := svc.ReviewAlert(ctx, exactAlpha.ID, AlertStatusDismissed, "Matched ERP voucher #402."); !errors.Is(err, ErrReviewConflict) {
+		t.Fatalf("expected ErrReviewConflict for conflicting decision, got %v", err)
+	}
+	if _, err := svc.ReviewAlert(ctx, exactAlpha.ID, AlertStatusConfirmed, "Different note text."); !errors.Is(err, ErrReviewConflict) {
+		t.Fatalf("expected ErrReviewConflict for modified note, got %v", err)
+	}
+
+	// 4. Pending -> Dismissed works and updates dashboard summary counts.
+	dismissRes, err := svc.ReviewAlert(ctx, fuzzyBeta.ID, AlertStatusDismissed, "Vendor issued credit memo for typo invoice.")
+	if err != nil {
+		t.Fatalf("dismiss review failed: %v", err)
+	}
+	if dismissRes.PreviousStatus != AlertStatusPending || dismissRes.Status != AlertStatusDismissed || dismissRes.Replayed {
+		t.Fatalf("unexpected dismiss response: %+v", dismissRes)
+	}
+
+	// 5. Audit log listing, filtering, pagination, and empty results.
+	allAudits, err := svc.ListAuditLogs(ctx, AuditLogListQuery{Limit: 10, Offset: 0, EntityType: AuditEntityTypeAlert})
+	if err != nil {
+		t.Fatalf("ListAuditLogs failed: %v", err)
+	}
+	if allAudits.Total != 2 || len(allAudits.AuditLogs) != 2 {
+		t.Fatalf("expected exactly 2 audit logs, got total=%d len=%d", allAudits.Total, len(allAudits.AuditLogs))
+	}
+	if allAudits.AuditLogs[0].EntityID != fuzzyBeta.ID || allAudits.AuditLogs[1].EntityID != exactAlpha.ID {
+		t.Fatalf("expected newest-first audit ordering, got %+v", allAudits.AuditLogs)
+	}
+
+	alphaAudits, err := svc.ListAuditLogs(ctx, AuditLogListQuery{Limit: 10, Offset: 0, EntityType: AuditEntityTypeAlert, EntityID: &exactAlpha.ID})
+	if err != nil {
+		t.Fatalf("filtered ListAuditLogs failed: %v", err)
+	}
+	if alphaAudits.Total != 1 || alphaAudits.AuditLogs[0].Note != "Matched ERP voucher #402." || alphaAudits.AuditLogs[0].PreviousStatus != "pending" || alphaAudits.AuditLogs[0].NewStatus != "confirmed" {
+		t.Fatalf("unexpected filtered audit log: %+v", alphaAudits)
+	}
+
+	missingID := int64(99999)
+	emptyAudits, err := svc.ListAuditLogs(ctx, AuditLogListQuery{Limit: 10, Offset: 0, EntityType: AuditEntityTypeAlert, EntityID: &missingID})
+	if err != nil || emptyAudits.Total != 0 || len(emptyAudits.AuditLogs) != 0 {
+		t.Fatalf("expected empty audit log slice, got %+v err=%v", emptyAudits, err)
+	}
+
+	// 6. Terminal state without matching audit evidence must return ErrReviewConflict rather than fabricating a replay.
+	if _, err := pool.Exec(ctx, "UPDATE alerts SET status = 'confirmed' WHERE id = $1", exactGamma.ID); err != nil {
+		t.Fatalf("direct status update failed: %v", err)
+	}
+	if _, err := svc.ReviewAlert(ctx, exactGamma.ID, AlertStatusConfirmed, "Trying to fabricate replay."); !errors.Is(err, ErrReviewConflict) {
+		t.Fatalf("expected ErrReviewConflict when audit evidence is missing, got %v", err)
+	}
+
+	// Reset exactGamma back to pending for concurrency & rollback tests.
+	if _, err := pool.Exec(ctx, "UPDATE alerts SET status = 'pending' WHERE id = $1", exactGamma.ID); err != nil {
+		t.Fatalf("reset alert status failed: %v", err)
+	}
+
+	// 7. Re-running detection preserves confirmed/dismissed statuses and audit history.
+	if _, err := svc.RunExactDuplicateDetection(ctx); err != nil {
+		t.Fatalf("re-run exact detection failed: %v", err)
+	}
+	if _, err := svc.RunFuzzyDuplicateDetection(ctx); err != nil {
+		t.Fatalf("re-run fuzzy detection failed: %v", err)
+	}
+	summary, err := svc.GetDashboardSummary(ctx)
+	if err != nil {
+		t.Fatalf("GetDashboardSummary failed: %v", err)
+	}
+	if summary.TotalAlerts != 3 || summary.PendingAlerts != 1 || summary.ConfirmedAlerts != 1 || summary.DismissedAlerts != 1 {
+		t.Fatalf("unexpected review dashboard counts: %+v", summary)
+	}
+
+	// 8. Audit insertion failure rolls back the alert status update inside the same transaction.
+	if _, err := pool.Exec(ctx, `
+		CREATE OR REPLACE FUNCTION fail_audit_insert_for_test() RETURNS trigger AS $$
+		BEGIN
+			RAISE EXCEPTION 'simulated audit_logs failure';
+		END;
+		$$ LANGUAGE plpgsql;
+		CREATE TRIGGER trg_fail_audit_insert_for_test
+		BEFORE INSERT ON audit_logs
+		FOR EACH ROW EXECUTE FUNCTION fail_audit_insert_for_test();
+	`); err != nil {
+		t.Fatalf("create test trigger failed: %v", err)
+	}
+
+	if _, err := svc.ReviewAlert(ctx, exactGamma.ID, AlertStatusConfirmed, "Should roll back."); err == nil {
+		t.Fatal("expected ReviewAlert to fail when audit_logs insert trigger raises error")
+	}
+
+	if _, err := pool.Exec(ctx, `
+		DROP TRIGGER IF EXISTS trg_fail_audit_insert_for_test ON audit_logs;
+		DROP FUNCTION IF EXISTS fail_audit_insert_for_test();
+	`); err != nil {
+		t.Fatalf("drop test trigger failed: %v", err)
+	}
+
+	afterRollback, err := svc.GetAlert(ctx, exactGamma.ID)
+	if err != nil {
+		t.Fatalf("GetAlert after rollback failed: %v", err)
+	}
+	if afterRollback.Status != AlertStatusPending {
+		t.Fatalf("expected alert status to remain pending after audit failure rollback, got %q", afterRollback.Status)
+	}
+
+	// 9. Concurrent opposing/identical review requests preserve single transition and single audit log.
+	const workers = 6
+	startGate := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make([]AlertReviewResult, workers)
+	errs := make([]error, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startGate
+			decision := AlertStatusConfirmed
+			note := "Concurrent confirm note"
+			if idx%2 == 1 {
+				decision = AlertStatusDismissed
+				note = "Concurrent dismiss note"
+			}
+			results[idx], errs[idx] = svc.ReviewAlert(ctx, exactGamma.ID, decision, note)
+		}(i)
+	}
+	close(startGate)
+	wg.Wait()
+
+	nonReplayedSuccess := 0
+	replayedSuccess := 0
+	conflicts := 0
+	for i := 0; i < workers; i++ {
+		if errs[i] == nil {
+			if results[i].Replayed {
+				replayedSuccess++
+			} else {
+				nonReplayedSuccess++
+			}
+		} else if errors.Is(errs[i], ErrReviewConflict) {
+			conflicts++
+		} else {
+			t.Fatalf("unexpected concurrent review error[%d]: %v", i, errs[i])
+		}
+	}
+	if nonReplayedSuccess != 1 {
+		t.Fatalf("expected exactly 1 non-replayed transition, got %d (replayed=%d, conflicts=%d)", nonReplayedSuccess, replayedSuccess, conflicts)
+	}
+
+	gammaAudits, err := svc.ListAuditLogs(ctx, AuditLogListQuery{Limit: 10, Offset: 0, EntityType: AuditEntityTypeAlert, EntityID: &exactGamma.ID})
+	if err != nil {
+		t.Fatalf("query gamma audits failed: %v", err)
+	}
+	if gammaAudits.Total != 1 {
+		t.Fatalf("expected exactly 1 audit entry after concurrent reviews, got %d", gammaAudits.Total)
+	}
+
+	// 10. Filtered CSV export returns matching records.
+	csvBytes, count, err := svc.ExportAlertsCSV(ctx, AlertListQuery{Status: AlertStatusDismissed})
+	if err != nil {
+		t.Fatalf("ExportAlertsCSV failed: %v", err)
+	}
+	if count != 1 || !strings.Contains(string(csvBytes), "TXN-REV-3") || strings.Contains(string(csvBytes), "TXN-REV-1") {
+		t.Fatalf("unexpected filtered CSV export (count=%d): %s", count, string(csvBytes))
+	}
+}

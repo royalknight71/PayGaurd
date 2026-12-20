@@ -1,6 +1,7 @@
 import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { AppLayout } from './components/layout/AppLayout';
 import { AlertsPage } from './pages/AlertsPage';
+import { AuditTrailPage } from './pages/AuditTrailPage';
 import { DetectionPage } from './pages/DetectionPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { OverviewPage } from './pages/OverviewPage';
@@ -14,6 +15,7 @@ export function AppRoutes() {
         <Route path="/transactions" element={<TransactionsPage />} />
         <Route path="/detection" element={<DetectionPage />} />
         <Route path="/alerts" element={<AlertsPage />} />
+        <Route path="/audit-logs" element={<AuditTrailPage />} />
         <Route path="*" element={<NotFoundPage />} />
       </Routes>
     </AppLayout>
