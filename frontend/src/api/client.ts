@@ -1,8 +1,11 @@
 import type {
   Alert,
   AlertListResult,
+  AlertReviewRequest,
+  AlertReviewResult,
   AnomalyDetectionSummary,
   ApiErrorEnvelope,
+  AuditLogListResult,
   BatchListResult,
   DashboardSummary,
   ExactDetectionSummary,
@@ -284,4 +287,102 @@ export async function listAlerts(params: ListAlertsParams, signal?: AbortSignal)
 
 export async function getAlert(alertId: number, signal?: AbortSignal): Promise<Alert> {
   return requestJson<Alert>(`/api/v1/alerts/${alertId}`, { signal });
+}
+
+export async function reviewAlert(
+  alertId: number,
+  payload: AlertReviewRequest,
+  signal?: AbortSignal,
+): Promise<AlertReviewResult> {
+  return requestJson<AlertReviewResult>(`/api/v1/alerts/${alertId}/review`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+}
+
+export interface ListAuditLogsParams {
+  limit?: number;
+  offset?: number;
+  entity_type?: string;
+  entity_id?: number;
+}
+
+export async function listAuditLogs(
+  params: ListAuditLogsParams,
+  signal?: AbortSignal,
+): Promise<AuditLogListResult> {
+  const qs = buildQueryString({
+    limit: params.limit,
+    offset: params.offset,
+    entity_type: params.entity_type,
+    entity_id: params.entity_id,
+  });
+  return requestJson<AuditLogListResult>(`/api/v1/audit-logs${qs}`, { signal });
+}
+
+export interface ExportAlertsCsvParams {
+  alert_type?: string;
+  severity?: string;
+  status?: string;
+  search?: string;
+}
+
+export interface ExportAlertsCsvResult {
+  blob: Blob;
+  filename: string;
+  rowCount?: number;
+}
+
+function parseAttachmentFilename(headerValue: string | null, fallback: string): string {
+  if (!headerValue) {
+    return fallback;
+  }
+  const match = /filename="?([^";]+)"?/i.exec(headerValue);
+  return match?.[1]?.trim() || fallback;
+}
+
+export async function exportAlertsCsv(
+  params: ExportAlertsCsvParams,
+  signal?: AbortSignal,
+): Promise<ExportAlertsCsvResult> {
+  const qs = buildQueryString({
+    alert_type: params.alert_type,
+    severity: params.severity,
+    status: params.status,
+    search: params.search?.trim(),
+  });
+
+  let response: Response;
+  try {
+    response = await fetch(`/api/v1/reports/alerts.csv${qs}`, { signal });
+  } catch (err) {
+    if (isAbortError(err)) {
+      throw err;
+    }
+    throw new PayGuardApiError(
+      0,
+      'NETWORK_ERROR',
+      'Unable to connect to the PayGuard backend API. Verify the server and network connection.',
+      true,
+    );
+  }
+
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+
+  const blob = await response.blob();
+  const filename = parseAttachmentFilename(
+    response.headers.get('content-disposition'),
+    'payguard-alerts-report.csv',
+  );
+  const rawCount = response.headers.get('x-export-row-count');
+  const parsedCount = rawCount ? Number(rawCount) : undefined;
+  return {
+    blob,
+    filename,
+    rowCount: parsedCount !== undefined && Number.isFinite(parsedCount) ? parsedCount : undefined,
+  };
 }

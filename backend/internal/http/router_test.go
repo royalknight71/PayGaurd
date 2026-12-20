@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/royalknight71/PayGaurd/backend/internal/detection"
@@ -59,6 +60,13 @@ type mockDetectionService struct {
 	listErr        error
 	dashboard      detection.DashboardSummary
 	dashboardErr   error
+	reviewResult   detection.AlertReviewResult
+	reviewErr      error
+	auditLogs      detection.AuditLogListResult
+	auditLogsErr   error
+	exportCSV      []byte
+	exportCount    int
+	exportErr      error
 }
 
 func (m mockDetectionService) RunExactDuplicateDetection(_ context.Context) (detection.DetectionSummary, error) {
@@ -83,6 +91,18 @@ func (m mockDetectionService) GetAlert(_ context.Context, _ int64) (detection.Al
 
 func (m mockDetectionService) GetDashboardSummary(_ context.Context) (detection.DashboardSummary, error) {
 	return m.dashboard, m.dashboardErr
+}
+
+func (m mockDetectionService) ExportAlertsCSV(_ context.Context, _ detection.AlertListQuery) ([]byte, int, error) {
+	return m.exportCSV, m.exportCount, m.exportErr
+}
+
+func (m mockDetectionService) ReviewAlert(_ context.Context, _ int64, _, _ string) (detection.AlertReviewResult, error) {
+	return m.reviewResult, m.reviewErr
+}
+
+func (m mockDetectionService) ListAuditLogs(_ context.Context, _ detection.AuditLogListQuery) (detection.AuditLogListResult, error) {
+	return m.auditLogs, m.auditLogsErr
 }
 
 func TestNewRouter_HealthAndReadyRoutes(t *testing.T) {
@@ -180,6 +200,32 @@ func TestNewRouter_HealthAndReadyRoutes(t *testing.T) {
 		router.ServeHTTP(recDashboard, reqDashboard)
 		if recDashboard.Code != http.StatusOK {
 			t.Fatalf("GET /api/v1/dashboard/summary: expected 200, got %d", recDashboard.Code)
+		}
+
+		reqReview := httptest.NewRequest(
+			http.MethodPost,
+			"/api/v1/alerts/7/review",
+			strings.NewReader(`{"decision":"confirmed","note":"Verified invoice."}`),
+		)
+		reqReview.Header.Set("Content-Type", "application/json")
+		recReview := httptest.NewRecorder()
+		router.ServeHTTP(recReview, reqReview)
+		if recReview.Code != http.StatusOK {
+			t.Fatalf("POST /api/v1/alerts/7/review: expected 200, got %d", recReview.Code)
+		}
+
+		reqAudit := httptest.NewRequest(http.MethodGet, "/api/v1/audit-logs?entity_type=alert&entity_id=7", nil)
+		recAudit := httptest.NewRecorder()
+		router.ServeHTTP(recAudit, reqAudit)
+		if recAudit.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/audit-logs: expected 200, got %d", recAudit.Code)
+		}
+
+		reqExport := httptest.NewRequest(http.MethodGet, "/api/v1/reports/alerts.csv", nil)
+		recExport := httptest.NewRecorder()
+		router.ServeHTTP(recExport, reqExport)
+		if recExport.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/reports/alerts.csv: expected 200, got %d", recExport.Code)
 		}
 	})
 

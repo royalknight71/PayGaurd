@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowLeftRight,
+  History,
   LayoutDashboard,
   PanelLeftClose,
   PanelLeftOpen,
@@ -23,6 +24,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/transactions', label: 'Transactions', icon: ArrowLeftRight },
   { to: '/detection', label: 'Detection Center', icon: Activity },
   { to: '/alerts', label: 'Alerts', icon: AlertTriangle },
+  { to: '/audit-logs', label: 'Audit Trail', icon: History },
 ];
 
 export interface SidebarProps {

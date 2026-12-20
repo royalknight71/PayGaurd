@@ -15,8 +15,11 @@ type fakeDetectionStore struct {
 	persistFn        func(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error)
 	persistAnomalyFn func(ctx context.Context, alerts []AlertToPersist) (PersistAlertsOutcome, error)
 	listFn           func(ctx context.Context, query AlertListQuery) (AlertListResult, error)
+	exportFn         func(ctx context.Context, query AlertListQuery, maxRows int) ([]Alert, error)
 	getAlertFn       func(ctx context.Context, alertID int64) (Alert, error)
 	dashboardFn      func(ctx context.Context) (DashboardSummary, error)
+	reviewFn         func(ctx context.Context, alertID int64, actor, decision, note string) (AlertReviewResult, error)
+	auditLogsFn      func(ctx context.Context, query AuditLogListQuery) (AuditLogListResult, error)
 }
 
 func (f *fakeDetectionStore) LoadTransactionsForDetection(ctx context.Context, limit int) ([]TransactionSnapshot, error) {
@@ -47,6 +50,27 @@ func (f *fakeDetectionStore) GetAlertByID(ctx context.Context, alertID int64) (A
 
 func (f *fakeDetectionStore) GetDashboardSummary(ctx context.Context) (DashboardSummary, error) {
 	return f.dashboardFn(ctx)
+}
+
+func (f *fakeDetectionStore) ListAlertsForExport(ctx context.Context, query AlertListQuery, maxRows int) ([]Alert, error) {
+	if f.exportFn == nil {
+		return []Alert{}, nil
+	}
+	return f.exportFn(ctx, query, maxRows)
+}
+
+func (f *fakeDetectionStore) ReviewAlert(ctx context.Context, alertID int64, actor, decision, note string) (AlertReviewResult, error) {
+	if f.reviewFn == nil {
+		return AlertReviewResult{}, nil
+	}
+	return f.reviewFn(ctx, alertID, actor, decision, note)
+}
+
+func (f *fakeDetectionStore) ListAuditLogs(ctx context.Context, query AuditLogListQuery) (AuditLogListResult, error) {
+	if f.auditLogsFn == nil {
+		return AuditLogListResult{AuditLogs: []AuditLogEntry{}, Limit: query.Limit, Offset: query.Offset}, nil
+	}
+	return f.auditLogsFn(ctx, query)
 }
 
 func TestService_RunExactDuplicateDetection(t *testing.T) {

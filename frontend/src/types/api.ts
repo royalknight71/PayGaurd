@@ -35,6 +35,8 @@ export interface DashboardSummary {
   total_ingestion_batches: number;
   total_alerts: number;
   pending_alerts: number;
+  confirmed_alerts: number;
+  dismissed_alerts: number;
   high_and_critical_alerts: number;
   alerts_by_type: AlertTypeCounts;
   alerts_by_severity: AlertSeverityCounts;
@@ -209,6 +211,43 @@ export interface Alert {
 
 export interface AlertListResult {
   alerts: Alert[];
+  limit: number;
+  offset: number;
+  total: number;
+}
+
+export type AlertReviewDecision = 'confirmed' | 'dismissed';
+
+export interface AlertReviewRequest {
+  decision: AlertReviewDecision;
+  note: string;
+}
+
+export interface AlertReviewResult {
+  alert_id: number;
+  previous_status: AlertStatus | string;
+  status: AlertStatus | string;
+  actor: string;
+  note: string;
+  reviewed_at: string;
+  replayed: boolean;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  entity_type: string;
+  entity_id: number;
+  action: string;
+  actor: string;
+  previous_status?: string;
+  new_status?: string;
+  note?: string;
+  details: string;
+  created_at: string;
+}
+
+export interface AuditLogListResult {
+  audit_logs: AuditLogEntry[];
   limit: number;
   offset: number;
   total: number;

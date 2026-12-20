@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Eye, FilterX, Search } from 'lucide-react';
+import { Download, Eye, FilterX, Search } from 'lucide-react';
 import {
+  exportAlertsCsv,
   getAlert,
   getErrorMessage,
   isAbortError,
@@ -52,10 +53,71 @@ export function AlertsPage() {
   const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportSuccess, setExportSuccess] = useState<string | null>(null);
 
   const retry = useCallback(() => {
     setReloadToken((t) => t + 1);
   }, []);
+
+  const refreshAlertDetail = useCallback(async (alertId: number) => {
+    try {
+      const latest = await getAlert(alertId);
+      setSelectedAlert(latest);
+      setReloadToken((t) => t + 1);
+    } catch (err) {
+      if (!isAbortError(err)) {
+        setDetailError(getErrorMessage(err, 'Unable to refresh alert details.'));
+      }
+    }
+  }, []);
+
+  const handleAlertReviewed = useCallback(
+    async (alertId: number) => {
+      await refreshAlertDetail(alertId);
+    },
+    [refreshAlertDetail],
+  );
+
+  const handleExportCsv = useCallback(async () => {
+    if (exporting) {
+      return;
+    }
+    setExporting(true);
+    setExportError(null);
+    setExportSuccess(null);
+
+    try {
+      const { blob, filename, rowCount } = await exportAlertsCsv({
+        alert_type: alertType || undefined,
+        severity: severity || undefined,
+        status: status || undefined,
+        search: appliedSearch || undefined,
+      });
+
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      URL.revokeObjectURL(objectUrl);
+
+      setExportSuccess(
+        rowCount !== undefined
+          ? `Exported ${rowCount.toLocaleString('en-IN')} matching alert(s) to ${filename}.`
+          : `Exported matching alerts to ${filename}.`,
+      );
+    } catch (err) {
+      if (!isAbortError(err)) {
+        setExportError(getErrorMessage(err, 'Failed to export filtered CSV report.'));
+      }
+    } finally {
+      setExporting(false);
+    }
+  }, [exporting, alertType, severity, status, appliedSearch]);
 
   useEffect(() => {
     let active = true;
@@ -298,18 +360,43 @@ export function AlertsPage() {
             Alerts & Risk Evidence
           </h1>
           <p className="mt-0.5 text-xs text-[#64748B] sm:text-sm">
-            Investigate duplicate payment and anomaly evidence. Review statuses remain read-only
-            until Day 7.
+            Investigate duplicate payment and anomaly evidence, submit final review decisions, and
+            export filtered CSV reports.
           </p>
         </div>
 
-        {data ? (
-          <p className="tabular-nums text-xs font-medium text-[#64748B]">
-            <span className="font-semibold text-[#1E293B]">{data.total.toLocaleString('en-IN')}</span>{' '}
-            matching alerts
-          </p>
-        ) : null}
+        <div className="flex flex-wrap items-center gap-3">
+          {data ? (
+            <p className="tabular-nums text-xs font-medium text-[#64748B]">
+              <span className="font-semibold text-[#1E293B]">{data.total.toLocaleString('en-IN')}</span>{' '}
+              matching alerts
+            </p>
+          ) : null}
+
+          <button
+            type="button"
+            disabled={exporting}
+            onClick={handleExportCsv}
+            title="Exports all matching alerts across pages (up to 10,000 records)"
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0F172A] transition-colors duration-150 hover:border-teal-300 hover:bg-teal-50/60 hover:text-[#0D9488] disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{exporting ? 'Exporting CSV…' : 'Export CSV (All Matching)'}</span>
+          </button>
+        </div>
       </div>
+
+      {exportError ? (
+        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-900">
+          {exportError}
+        </div>
+      ) : null}
+
+      {exportSuccess ? (
+        <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
+          {exportSuccess}
+        </div>
+      ) : null}
 
       <section
         aria-label="Alert filters"
@@ -486,6 +573,8 @@ export function AlertsPage() {
         loading={detailLoading}
         errorMessage={detailError}
         onClose={handleCloseDetail}
+        onAlertReviewed={handleAlertReviewed}
+        onRefreshAlert={refreshAlertDetail}
       />
     </div>
   );

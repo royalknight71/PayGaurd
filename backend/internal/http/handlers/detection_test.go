@@ -20,8 +20,11 @@ type fakeDetectionService struct {
 	runFuzzyFn   func(ctx context.Context) (detection.FuzzyDetectionSummary, error)
 	runAnomalyFn func(ctx context.Context) (detection.AnomalyDetectionSummary, error)
 	listFn       func(ctx context.Context, query detection.AlertListQuery) (detection.AlertListResult, error)
+	exportFn     func(ctx context.Context, query detection.AlertListQuery) ([]byte, int, error)
 	getAlertFn   func(ctx context.Context, alertID int64) (detection.Alert, error)
 	dashboardFn  func(ctx context.Context) (detection.DashboardSummary, error)
+	reviewFn     func(ctx context.Context, alertID int64, decision, note string) (detection.AlertReviewResult, error)
+	auditLogsFn  func(ctx context.Context, query detection.AuditLogListQuery) (detection.AuditLogListResult, error)
 }
 
 func (f *fakeDetectionService) RunExactDuplicateDetection(ctx context.Context) (detection.DetectionSummary, error) {
@@ -52,6 +55,27 @@ func (f *fakeDetectionService) GetAlert(ctx context.Context, alertID int64) (det
 
 func (f *fakeDetectionService) GetDashboardSummary(ctx context.Context) (detection.DashboardSummary, error) {
 	return f.dashboardFn(ctx)
+}
+
+func (f *fakeDetectionService) ExportAlertsCSV(ctx context.Context, query detection.AlertListQuery) ([]byte, int, error) {
+	if f.exportFn == nil {
+		return nil, 0, nil
+	}
+	return f.exportFn(ctx, query)
+}
+
+func (f *fakeDetectionService) ReviewAlert(ctx context.Context, alertID int64, decision, note string) (detection.AlertReviewResult, error) {
+	if f.reviewFn == nil {
+		return detection.AlertReviewResult{}, nil
+	}
+	return f.reviewFn(ctx, alertID, decision, note)
+}
+
+func (f *fakeDetectionService) ListAuditLogs(ctx context.Context, query detection.AuditLogListQuery) (detection.AuditLogListResult, error) {
+	if f.auditLogsFn == nil {
+		return detection.AuditLogListResult{AuditLogs: []detection.AuditLogEntry{}, Limit: query.Limit, Offset: query.Offset}, nil
+	}
+	return f.auditLogsFn(ctx, query)
 }
 
 func TestDetectionHandler_RunExactDetection(t *testing.T) {

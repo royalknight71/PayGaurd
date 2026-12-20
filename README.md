@@ -14,11 +14,11 @@ PayGuard addresses this by ingesting vendor payment records, normalizing monetar
 
 ---
 
-## Current Implementation Status (Day 6)
+## Current Implementation Status (Day 7)
 
-PayGuard is being built incrementally over a 9-day roadmap. **Days 1 through 6 are implemented.** Manual alert review mutations (confirm/dismiss), audit trail workflows, and downloadable reports belong to **Day 7** and are not implemented yet.
+PayGuard is being built incrementally over a 9-day roadmap. **Days 1 through 7 are implemented.** Synthetic evaluation/benchmarking (Day 8) and CI/CD polish (Day 9) remain planned.
 
-### Implemented (Days 1–5)
+### Implemented (Days 1–7)
 - **Day 1 Foundation:**
   - Financial domain fundamentals, requirements, HLD, LLD, database design, engineering decision log, and Day 1 interview learning notes under `docs/`
   - Versioned PostgreSQL 16 schema migrations (`000001_initial_schema.*` and `000002_alert_deduplication_and_rules.*`) and `docker-compose.yml`
@@ -52,9 +52,14 @@ PayGuard is being built incrementally over a 9-day roadmap. **Days 1 through 6 a
   - Read and aggregation endpoints: `GET /api/v1/dashboard/summary`, `GET /api/v1/transactions` (with server-side pagination, search, and precision-safe decimal string `amount_minor`), `GET /api/v1/ingestion/batches`, extended `GET /api/v1/alerts` (`severity`, `status`, `search`, `total`), and `GET /api/v1/alerts/{id}`
   - React + TypeScript + Vite + Tailwind CSS + Recharts financial monitoring dashboard (`frontend/`) with Overview, Transactions (CSV drag-and-drop import, outcome & rejected row viewer, searchable table), Detection Center (sequential execution of Exact, Fuzzy, and Anomaly engines), and Alerts (filterable queue + read-only explainable evidence & `risk_assessment` dialog)
   - Vite development proxy (`/api`, `/health`, `/ready` -> `VITE_API_PROXY_TARGET`, default `http://127.0.0.1:18080`)
+- **Day 7 Alert Review, Transactional Audit Logging & CSV Reporting (`internal/detection/review.go`, `frontend/src/pages/AuditTrailPage.tsx`):**
+  - Terminal manual review workflow (`pending` -> `confirmed` or `dismissed`) with mandatory trimmed justification note (`1..500` Unicode runes) via `POST /api/v1/alerts/{id}/review`
+  - Atomic PostgreSQL `READ COMMITTED` transaction locking the alert row with `SELECT ... FOR UPDATE`, updating `alerts.status`/`updated_at`, and appending an `audit_logs` record using simulated actor `local-reviewer`
+  - Safe idempotent replay (`replayed: true` preserving original timestamp without duplicate audit entries) and strict `409 REVIEW_CONFLICT` protection under concurrent or conflicting requests
+  - Read-only paginated audit trail (`GET /api/v1/audit-logs`), extended dashboard review counts (`pending_alerts`, `confirmed_alerts`, `dismissed_alerts`), and formula-injection-safe filtered CSV export (`GET /api/v1/reports/alerts.csv`, capped at `10,000` rows)
+  - Frontend review confirmation workflow in `AlertDetailsDialog`, filtered **Export CSV** action on `AlertsPage`, review breakdown on `OverviewPage`, and dedicated `AuditTrailPage` (`/audit-logs`)
 
-### Planned Features (Days 7–9)
-- **Day 7:** Manual exception review workflow (confirm/dismiss), audit trail logging, and downloadable reports
+### Planned Features (Days 8–9)
 - **Day 8:** Synthetic dataset evaluation, integration testing, and performance benchmarking
 - **Day 9:** CI/CD (GitHub Actions), container polish, and final documentation
 
@@ -220,7 +225,7 @@ These thresholds are conservative initial MVP heuristics, not empirically valida
 
 ---
 
-## REST API Endpoints (Days 1–5)
+## REST API Endpoints (Days 1–7)
 
 ### 1. Health & Readiness (Day 1)
 - `GET /health` -> `200`: `{"status":"ok","service":"payguard"}`
@@ -427,11 +432,55 @@ Returns `422` (`DETECTION_TRANSACTION_LIMIT_EXCEEDED` or `ANOMALY_CANDIDATE_LIMI
 ```
 Returns `400` (`INVALID_LIMIT`, `INVALID_OFFSET`, `INVALID_ALERT_TYPE`, `INVALID_SEVERITY`, `INVALID_ALERT_STATUS`, `INVALID_SEARCH`) for invalid query parameters (`limit` must be `1..100`, `offset >= 0`, `search <= 128` characters). Day 6 extends `GET /api/v1/alerts` with optional `severity` (`low`, `medium`, `high`, `critical`), `status` (`pending`, `confirmed`, `dismissed`), `search`, and `total` matching record count.
 
-### 8. Dashboard Summary, Transactions, Batches & Alert Detail (Day 6)
-- `GET /api/v1/dashboard/summary`: Returns SQL-aggregated totals (`total_transactions`, `total_ingestion_batches`, `total_alerts`, `pending_alerts`, `high_and_critical_alerts`, `alerts_by_type`, `alerts_by_severity`).
+### 8. Dashboard Summary, Transactions, Batches & Alert Detail (Day 6–7)
+- `GET /api/v1/dashboard/summary`: Returns SQL-aggregated totals (`total_transactions`, `total_ingestion_batches`, `total_alerts`, `pending_alerts`, `confirmed_alerts`, `dismissed_alerts`, `high_and_critical_alerts`, `alerts_by_type`, `alerts_by_severity`).
 - `GET /api/v1/transactions?limit=20&offset=0&search=`: Returns paginated transactions ordered by `(transaction_timestamp DESC, id DESC)` with `total` matching count. `amount_minor` is serialized as a decimal string (e.g., `"500000"`) to avoid IEEE-754 precision loss in JavaScript clients for values exceeding `Number.MAX_SAFE_INTEGER`.
 - `GET /api/v1/ingestion/batches?limit=20&offset=0`: Returns paginated ingestion batches ordered by `(created_at DESC, id DESC)` with `total` count.
 - `GET /api/v1/alerts/{id}`: Returns a single persisted alert with transaction references and `detection_details` JSONB (`400` for invalid ID, `404` when missing).
+
+### 9. Manual Alert Review, Audit History & CSV Reporting (Day 7)
+
+#### Alert Lifecycle & State Transitions
+- Supported statuses: `pending`, `confirmed`, `dismissed`.
+- Allowed transitions: `pending -> confirmed` and `pending -> dismissed` (both are terminal in this MVP; reopening, deletion, and escalation are not supported).
+- Reviewing an alert updates only `alerts.status` and `alerts.updated_at`. Original transaction records, `alert_type`, `rule_code`, `risk_score`, `severity`, `detection_details`, and `created_at` remain untouched, and repeated detection runs preserve reviewed alert states.
+- **Domain boundary:** A `confirmed` alert records analyst acceptance of a suspicious finding after review; it does not establish legal fraud, initiate a refund, or block a payment.
+
+#### Why PostgreSQL Transactions Are Required for Alert Reviews
+Without a database transaction and row-level locking, a crash or write failure between `UPDATE alerts` and `INSERT INTO audit_logs` can leave a finalized alert with no audit history, and concurrent review requests can read `status = 'pending'` simultaneously and overwrite each other or create duplicate audit logs. PayGuard executes every review inside a `READ COMMITTED` PostgreSQL transaction (`BEGIN` -> `SELECT status, updated_at FROM alerts WHERE id = $1 FOR UPDATE` -> state validation -> `UPDATE alerts ... WHERE id = $1 AND status = 'pending'` -> `INSERT INTO audit_logs` -> `COMMIT`). If audit insertion fails, PostgreSQL rolls back the alert status update automatically.
+
+#### Review Alert (`POST /api/v1/alerts/{id}/review`)
+- **Request:**
+```json
+{
+  "decision": "confirmed",
+  "note": "Invoice references and payment amounts match the supporting records."
+}
+```
+- **Validation:** Positive integer `{id}`, `decision` in `{confirmed, dismissed}`, trimmed non-empty `note` (`1..500` Unicode runes, unsafe control characters rejected), strict JSON (`DisallowUnknownFields`, `16 KiB` body cap).
+- **Response (`200 OK`):**
+```json
+{
+  "alert_id": 12,
+  "previous_status": "pending",
+  "status": "confirmed",
+  "actor": "local-reviewer",
+  "note": "Invoice references and payment amounts match the supporting records.",
+  "reviewed_at": "2026-12-20T10:00:00Z",
+  "replayed": false
+}
+```
+- **Idempotency & Concurrency:** Repeating the exact same decision and normalized note against an already-reviewed alert with matching `audit_logs` evidence returns `200` with `"replayed": true` and the original review timestamp without inserting a duplicate audit row. Conflicting decisions, altered notes, or terminal rows lacking matching audit evidence return `409` (`REVIEW_CONFLICT`).
+
+#### Read-Only Audit History (`GET /api/v1/audit-logs`)
+- Example: `GET /api/v1/audit-logs?entity_type=alert&entity_id=12&limit=20&offset=0`
+- Returns `audit_logs` ordered deterministically by `(created_at DESC, id DESC)` along with `limit`, `offset`, and `total` (empty array `[]` when empty). No `PUT`, `PATCH`, or `DELETE` endpoints exist; `audit_logs` is append-only through the application.
+
+#### Filtered CSV Alert Export (`GET /api/v1/reports/alerts.csv`)
+- Supports the same filters as `GET /api/v1/alerts`: `alert_type`, `severity`, `status`, `search`.
+- Exports all matching alerts up to `10,000` rows (`EXPORT_ROW_LIMIT_EXCEEDED`, HTTP `422` returned before sending partial CSV if exceeded).
+- Uses Go's `encoding/csv` writer (`Content-Type: text/csv; charset=utf-8`, `Content-Disposition: attachment; filename="payguard-alerts-report.csv"`).
+- **CSV Formula-Injection Protection:** Textual cells starting with `=`, `+`, `-`, `@`, control characters, or leading whitespace followed by a formula trigger are prefixed with `'` in the exported CSV without modifying stored PostgreSQL values.
 
 ---
 
@@ -502,6 +551,9 @@ curl.exe -X POST "http://127.0.0.1:18080/api/v1/detection/fuzzy"
 curl.exe -X POST "http://127.0.0.1:18080/api/v1/detection/anomalies"
 curl.exe "http://127.0.0.1:18080/api/v1/alerts?alert_type=rule_anomaly"
 curl.exe "http://127.0.0.1:18080/api/v1/alerts?limit=20&offset=0"
+curl.exe -X POST "http://127.0.0.1:18080/api/v1/alerts/1/review" -H "Content-Type: application/json" -d "{\"decision\":\"confirmed\",\"note\":\"Verified against vendor ledger.\"}"
+curl.exe "http://127.0.0.1:18080/api/v1/audit-logs?entity_type=alert&entity_id=1&limit=20&offset=0"
+curl.exe "http://127.0.0.1:18080/api/v1/reports/alerts.csv?status=confirmed" -o alerts-confirmed.csv
 ```
 
 ### 4. Run the Frontend Dashboard (`frontend/`)
@@ -594,7 +646,9 @@ go test -race -count=1 ./...
 - **Replay statistics only:** Replayed uploads (`replayed: true`) return persisted batch counts without historical row-level error arrays.
 - **Heuristic risk scores & potential false positives/negatives:** Risk weights (`risk_policy_v1`) are configurable heuristics for alert prioritization, not calibrated fraud probabilities. Pre-Day 5 alerts retain their original provisional scores (`80`/`high` and `60`/`medium`) without `risk_assessment` metadata unless re-evaluated in a future version. Conservative fuzzy and rule thresholds can miss edge cases (false negatives) while still flagging legitimate recurring bursts or seasonal vendor spikes (false positives). All alerts represent **potential** issues requiring human review, not confirmed fraud.
 - **Bounded synchronous detection:** Exact, fuzzy, and anomaly detection scan at most `10,000` transactions per run (`10,000` exact/fuzzy/anomaly candidate limits; fuzzy detection additionally caps comparisons at `50,000` and DP cells at `20,000,000`). Larger cumulative tables will require indexed SQL pre-filtering or asynchronous batched processing.
-- **Remaining roadmap:** Manual alert review mutations (confirm/dismiss), audit trail writes, and reporting exports are not implemented yet (Day 7). Alert statuses are read-only on Day 6, and the local development dashboard does not implement user authentication/RBAC yet.
+- **Local reviewer identity limitation:** PayGuard has no user authentication or RBAC in this MVP. All manual alert reviews record a fixed server-side simulated actor (`local-reviewer`) and must not be interpreted as cryptographically verified or authenticated human identities. Audit logs are append-only by application design, not database-level tamper-proof cryptography.
+- **CSV export bounds:** `GET /api/v1/reports/alerts.csv` is capped at `10,000` matching records per request (`422 EXPORT_ROW_LIMIT_EXCEEDED` when exceeded).
+- **Remaining roadmap:** Synthetic dataset benchmarking and full evaluation (Day 8) plus CI/CD and container polish (Day 9) remain planned.
 
 ## Disclaimer
 
