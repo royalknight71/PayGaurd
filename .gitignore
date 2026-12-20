@@ -21,6 +21,8 @@ frontend/.env.*.local
 # Temporary test artifacts
 *.tmp
 tmp/
+data/generated/
+*.generated.csv
 
 # IDE
 .vscode/

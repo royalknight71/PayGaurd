@@ -17,6 +17,13 @@ func LevenshteinDistance(a, b string) int {
 // levenshteinDistanceRunes computes Levenshtein distance on pre-decoded rune slices and also
 // returns the DP working-row width (min(m, n) + 1) so tests can verify space optimization directly.
 func levenshteinDistanceRunes(ra, rb []rune) (int, int) {
+	dist, rowWidth, _, _ := levenshteinDistanceRunesWithScratch(ra, rb, nil, nil)
+	return dist, rowWidth
+}
+
+// levenshteinDistanceRunesWithScratch computes Levenshtein distance using caller-provided
+// rolling-row scratch slices so batch fuzzy matching avoids per-pair DP buffer allocations.
+func levenshteinDistanceRunesWithScratch(ra, rb []rune, prev, curr []int) (int, int, []int, []int) {
 	// Ensure rb is always the shorter slice so the rolling-row buffers allocate O(min(m, n)) ints.
 	if len(ra) < len(rb) {
 		ra, rb = rb, ra
@@ -27,11 +34,19 @@ func levenshteinDistanceRunes(ra, rb []rune) (int, int) {
 	rowWidth := n + 1
 
 	if n == 0 {
-		return m, rowWidth
+		return m, rowWidth, prev, curr
 	}
 
-	prev := make([]int, rowWidth)
-	curr := make([]int, rowWidth)
+	if cap(prev) < rowWidth {
+		prev = make([]int, rowWidth)
+	} else {
+		prev = prev[:rowWidth]
+	}
+	if cap(curr) < rowWidth {
+		curr = make([]int, rowWidth)
+	} else {
+		curr = curr[:rowWidth]
+	}
 
 	// Base case: dp[0][j] = j (cost of inserting j characters into an empty prefix).
 	for j := 0; j <= n; j++ {
@@ -54,7 +69,57 @@ func levenshteinDistanceRunes(ra, rb []rune) (int, int) {
 		prev, curr = curr, prev
 	}
 
-	return prev[n], rowWidth
+	return prev[n], rowWidth, prev, curr
+}
+
+// levenshteinDistanceBytesWithScratch computes exact Levenshtein distance directly over UTF-8
+// bytes when the caller has already verified len(s) == utf8.RuneCountInString(s) (pure ASCII),
+// avoiding []rune heap allocations while remaining 100% identical to rune-level DP.
+func levenshteinDistanceBytesWithScratch(a, b string, prev, curr []int) (int, []int, []int) {
+	if len(a) < len(b) {
+		a, b = b, a
+	}
+
+	m := len(a)
+	n := len(b)
+	rowWidth := n + 1
+
+	if n == 0 {
+		return m, prev, curr
+	}
+
+	if cap(prev) < rowWidth {
+		prev = make([]int, rowWidth)
+	} else {
+		prev = prev[:rowWidth]
+	}
+	if cap(curr) < rowWidth {
+		curr = make([]int, rowWidth)
+	} else {
+		curr = curr[:rowWidth]
+	}
+
+	for j := 0; j <= n; j++ {
+		prev[j] = j
+	}
+
+	for i := 1; i <= m; i++ {
+		curr[0] = i
+		ai := a[i-1]
+		for j := 1; j <= n; j++ {
+			substitutionCost := 1
+			if ai == b[j-1] {
+				substitutionCost = 0
+			}
+			deletion := prev[j] + 1
+			insertion := curr[j-1] + 1
+			substitution := prev[j-1] + substitutionCost
+			curr[j] = min(deletion, insertion, substitution)
+		}
+		prev, curr = curr, prev
+	}
+
+	return prev[n], prev, curr
 }
 
 // NormalizedSimilarity returns 1 - distance / max(lenA, lenB) in [0.0, 1.0].

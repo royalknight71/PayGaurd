@@ -114,6 +114,7 @@ func DetectFuzzyDuplicatesWithLimits(ctx context.Context, transactions []Transac
 	exactMatchesSkipped := 0
 	similarityComparisons := 0
 	var totalDPCells int64
+	var prevDP, currDP []int
 
 	for _, bucket := range matchingGroups {
 		if err := ctx.Err(); err != nil {
@@ -129,6 +130,7 @@ func DetectFuzzyDuplicatesWithLimits(ctx context.Context, transactions []Transac
 		})
 
 		runeLengths := make([]int, len(group))
+		var runeSlices [][]rune
 		for idx, item := range group {
 			runeLengths[idx] = utf8.RuneCountInString(item.NormalizedInvoiceReference)
 		}
@@ -193,7 +195,26 @@ func DetectFuzzyDuplicatesWithLimits(ctx context.Context, transactions []Transac
 				totalDPCells += int64(lenA) * int64(lenB)
 				similarityComparisons++
 
-				dist := LevenshteinDistance(a.NormalizedInvoiceReference, b.NormalizedInvoiceReference)
+				var dist int
+				if len(a.NormalizedInvoiceReference) == lenA && len(b.NormalizedInvoiceReference) == lenB {
+					dist, prevDP, currDP = levenshteinDistanceBytesWithScratch(
+						a.NormalizedInvoiceReference,
+						b.NormalizedInvoiceReference,
+						prevDP,
+						currDP,
+					)
+				} else {
+					if runeSlices == nil {
+						runeSlices = make([][]rune, len(group))
+					}
+					if runeSlices[i] == nil {
+						runeSlices[i] = []rune(a.NormalizedInvoiceReference)
+					}
+					if runeSlices[j] == nil {
+						runeSlices[j] = []rune(b.NormalizedInvoiceReference)
+					}
+					dist, _, prevDP, currDP = levenshteinDistanceRunesWithScratch(runeSlices[i], runeSlices[j], prevDP, currDP)
+				}
 				if dist < 1 || dist > MaxFuzzyEditDistance {
 					continue
 				}
