@@ -78,7 +78,7 @@ describe('AlertDetailsDialog', () => {
     });
   });
 
-  it('handles legacy pre-Day 5 alerts and missing optional fields without crashing', () => {
+  it('handles legacy pre-Day 5 alerts and missing optional fields without crashing', async () => {
     vi.spyOn(client, 'listAuditLogs').mockResolvedValue({
       audit_logs: [],
       limit: 20,
@@ -105,6 +105,9 @@ describe('AlertDetailsDialog', () => {
     expect(screen.getByText('Stored Score: 80/100 (high)')).toBeInTheDocument();
     expect(screen.getByText(/legacy pre-Day 5 provisional scoring policy/i)).toBeInTheDocument();
     expect(screen.getByText('None (single-transaction rule)')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText(/No review audit entries recorded/i)).toBeInTheDocument();
+    });
   });
 
   it('requires a non-empty review note and supports confirmation before submitting pending alert review', async () => {

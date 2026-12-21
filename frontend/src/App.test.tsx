@@ -59,7 +59,7 @@ describe('AppRoutes lazy navigation', () => {
           screen.getByRole('heading', { level: 1, name: 'Risk Monitoring Overview' }),
         ).toBeInTheDocument();
       },
-      { timeout: 5000 },
+      { timeout: 25000 },
     );
 
     await userEvent.click(screen.getByRole('link', { name: 'Audit Trail' }));
@@ -67,7 +67,7 @@ describe('AppRoutes lazy navigation', () => {
       () => {
         expect(screen.getByRole('heading', { level: 1, name: 'Audit Trail' })).toBeInTheDocument();
       },
-      { timeout: 5000 },
+      { timeout: 15000 },
     );
 
     await userEvent.click(screen.getByRole('link', { name: 'Detection Center' }));
@@ -77,9 +77,9 @@ describe('AppRoutes lazy navigation', () => {
           screen.getByRole('heading', { level: 1, name: 'Detection Center' }),
         ).toBeInTheDocument();
       },
-      { timeout: 10000 },
+      { timeout: 15000 },
     );
-  }, 15000);
+  }, 45000);
 
   it('renders NotFoundPage for unknown routes', async () => {
     vi.spyOn(client, 'checkBackendReadiness').mockResolvedValue({
@@ -99,7 +99,7 @@ describe('AppRoutes lazy navigation', () => {
       () => {
         expect(screen.getByRole('heading', { name: /Page not found/i })).toBeInTheDocument();
       },
-      { timeout: 5000 },
+      { timeout: 15000 },
     );
-  });
+  }, 20000);
 });

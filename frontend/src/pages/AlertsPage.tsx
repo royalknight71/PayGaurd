@@ -230,12 +230,16 @@ export function AlertsPage() {
     setSearchInput('');
     setAppliedSearch('');
     setOffset(0);
+    setExportError(null);
+    setExportSuccess(null);
     setSearchParams({}, { replace: true });
   };
 
   const handleSearchSubmit = (e: FormEvent) => {
     e.preventDefault();
     setOffset(0);
+    setExportError(null);
+    setExportSuccess(null);
     setAppliedSearch(searchInput.trim());
   };
 

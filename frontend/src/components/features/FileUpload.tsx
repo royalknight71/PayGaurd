@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type DragEvent } from 'react';
+import { useRef, useState, type DragEvent } from 'react';
 import { FileSpreadsheet, Loader2, Upload, X } from 'lucide-react';
 import { formatFileSize } from '../../utils/formatters';
 import { validateCsvFile } from '../../utils/validation';
@@ -9,7 +9,6 @@ export interface FileUploadProps {
 }
 
 export function FileUpload({ uploading, onUpload }: FileUploadProps) {
-  const inputId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -107,23 +106,28 @@ export function FileUpload({ uploading, onUpload }: FileUploadProps) {
         </p>
 
         <div className="mt-3.5">
-          <label
-            htmlFor={inputId}
-            className={`inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-lg border border-[#E2E8F0] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#1E293B] transition-colors duration-150 hover:bg-slate-50 ${
-              uploading ? 'pointer-events-none opacity-50' : ''
-            }`}
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={() => inputRef.current?.click()}
+            className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-lg border border-[#E2E8F0] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#1E293B] transition-colors duration-150 hover:bg-slate-50 disabled:pointer-events-none disabled:opacity-50"
           >
             <FileSpreadsheet className="h-3.5 w-3.5 text-[#0D9488]" aria-hidden="true" />
             <span>Choose CSV File</span>
-          </label>
+          </button>
           <input
-            id={inputId}
             ref={inputRef}
             type="file"
             accept=".csv,text/csv"
             disabled={uploading}
-            onChange={(e) => handleFileSelection(e.target.files?.[0])}
-            className="visually-hidden"
+            aria-label="Choose CSV file"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              // Reset so choosing the same file again still emits a change event.
+              e.target.value = '';
+              handleFileSelection(file);
+            }}
+            className="hidden"
           />
         </div>
       </div>
