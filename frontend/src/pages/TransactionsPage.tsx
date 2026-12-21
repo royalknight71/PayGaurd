@@ -79,6 +79,7 @@ export function TransactionsPage() {
   const handleUpload = async (file: File) => {
     setUploading(true);
     setUploadError(null);
+    setImportResult(null);
     try {
       const outcome = await importTransactionsCsv(file);
       setImportResult(outcome);

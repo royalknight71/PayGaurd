@@ -18,6 +18,92 @@ services:
       retries: 10
       start_period: 5s
 
+  migrate:
+    image: postgres:16-alpine
+    container_name: payguard-migrate
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGUSER: ${POSTGRES_USER:-payguard}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-local_dev_password}
+      PGDATABASE: ${POSTGRES_DB:-payguard}
+    volumes:
+      - ./backend/migrations:/migrations:ro
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        has_batches=$$(psql -tAc "SELECT to_regclass('public.ingestion_batches');")
+        if [ -z "$$has_batches" ]; then
+          echo "Applying 000001_initial_schema.up.sql..."
+          psql -v ON_ERROR_STOP=1 -f /migrations/000001_initial_schema.up.sql
+        fi
+        has_rule_code=$$(psql -tAc "SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='alerts' AND column_name='rule_code';")
+        if [ -z "$$has_rule_code" ]; then
+          echo "Applying 000002_alert_deduplication_and_rules.up.sql..."
+          psql -v ON_ERROR_STOP=1 -f /migrations/000002_alert_deduplication_and_rules.up.sql
+        fi
+        echo "PayGuard database migrations verified."
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: payguard-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      APP_HOST: 0.0.0.0
+      # Keep the container listener fixed; APP_PORT controls the host mapping below.
+      APP_PORT: "18080"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: postgres://${POSTGRES_USER:-payguard}:${POSTGRES_PASSWORD:-local_dev_password}@postgres:5432/${POSTGRES_DB:-payguard}?sslmode=disable
+      RISK_EXACT_BASE: ${RISK_EXACT_BASE:-80}
+      RISK_EXACT_CLOSE_TIME_BONUS: ${RISK_EXACT_CLOSE_TIME_BONUS:-10}
+      RISK_FUZZY_BASE: ${RISK_FUZZY_BASE:-50}
+      RISK_FUZZY_SINGLE_EDIT_BONUS: ${RISK_FUZZY_SINGLE_EDIT_BONUS:-10}
+      RISK_FUZZY_HIGH_SIMILARITY_BONUS: ${RISK_FUZZY_HIGH_SIMILARITY_BONUS:-10}
+      RISK_FUZZY_CLOSE_TIME_BONUS: ${RISK_FUZZY_CLOSE_TIME_BONUS:-10}
+      RISK_FREQUENCY_BASE: ${RISK_FREQUENCY_BASE:-45}
+      RISK_FREQUENCY_HIGH_COUNT_BONUS: ${RISK_FREQUENCY_HIGH_COUNT_BONUS:-15}
+      RISK_AMOUNT_BASE: ${RISK_AMOUNT_BASE:-55}
+      RISK_AMOUNT_HIGH_RATIO_BONUS: ${RISK_AMOUNT_HIGH_RATIO_BONUS:-15}
+    ports:
+      - "127.0.0.1:${APP_PORT:-18080}:18080"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:18080/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: payguard-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5173:80"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
 volumes:
   payguard_pgdata:
     name: payguard_pgdata

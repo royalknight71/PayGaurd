@@ -1,0 +1,125 @@
+name: PayGuard CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (Go + PostgreSQL)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: payguard
+          POSTGRES_PASSWORD: ci_test_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U payguard -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Check Go formatting
+        working-directory: backend
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "The following Go files are not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        working-directory: backend
+        run: go vet ./...
+
+      - name: Build backend packages
+        working-directory: backend
+        run: go build ./...
+
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Provision and migrate isolated test databases
+        env:
+          PGPASSWORD: ci_test_password
+        run: |
+          psql -h 127.0.0.1 -U payguard -d postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE DATABASE payguard_ingestion_test;" \
+            -c "CREATE DATABASE payguard_detection_test;"
+          for db in payguard_ingestion_test payguard_detection_test; do
+            psql -h 127.0.0.1 -U payguard -d "$db" -v ON_ERROR_STOP=1 -f backend/migrations/000001_initial_schema.up.sql
+            psql -h 127.0.0.1 -U payguard -d "$db" -v ON_ERROR_STOP=1 -f backend/migrations/000002_alert_deduplication_and_rules.up.sql
+          done
+
+      - name: Run Go unit and isolated PostgreSQL integration tests
+        working-directory: backend
+        env:
+          PAYGUARD_INGESTION_TEST_DATABASE_URL: postgres://payguard:ci_test_password@127.0.0.1:5432/payguard_ingestion_test?sslmode=disable
+          PAYGUARD_DETECTION_TEST_DATABASE_URL: postgres://payguard:ci_test_password@127.0.0.1:5432/payguard_detection_test?sslmode=disable
+        run: go test -count=1 -cover ./...
+
+      - name: Run Go race detector tests
+        working-directory: backend
+        env:
+          PAYGUARD_INGESTION_TEST_DATABASE_URL: postgres://payguard:ci_test_password@127.0.0.1:5432/payguard_ingestion_test?sslmode=disable
+          PAYGUARD_DETECTION_TEST_DATABASE_URL: postgres://payguard:ci_test_password@127.0.0.1:5432/payguard_detection_test?sslmode=disable
+        run: go test -race -count=1 ./...
+
+  frontend:
+    name: Frontend (React + TypeScript)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies cleanly
+        working-directory: frontend
+        run: npm ci
+
+      - name: Run TypeScript typecheck
+        working-directory: frontend
+        run: npm run typecheck
+
+      - name: Run ESLint
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Run Vitest suite
+        working-directory: frontend
+        run: npm test
+
+      - name: Build production bundle
+        working-directory: frontend
+        run: npm run build
